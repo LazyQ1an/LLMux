@@ -59,13 +59,20 @@ export class Store {
     if (!this.db.prepare('PRAGMA table_info(requests)').all().some(c => c.name === 'attempts')) {
       this.db.exec('ALTER TABLE requests ADD COLUMN attempts INTEGER');
     }
+    const columns = this.db.prepare('PRAGMA table_info(requests)').all();
+    if (!columns.some(c => c.name === 'cost_usd')) this.db.exec('ALTER TABLE requests ADD COLUMN cost_usd REAL');
+    if (!columns.some(c => c.name === 'cached_tokens')) this.db.exec('ALTER TABLE requests ADD COLUMN cached_tokens INTEGER');
+    if (!this.db.prepare('PRAGMA table_info(keys)').all().some(c => c.name === 'limits')) {
+      this.db.exec("ALTER TABLE keys ADD COLUMN limits TEXT NOT NULL DEFAULT '{}'");
+    }
+    this.inflight = new Map();
     this.findKey = this.db.prepare('SELECT id, name, last_used_at FROM keys WHERE hash = ? AND disabled = 0');
     this.touchKey = this.db.prepare('UPDATE keys SET last_used_at = ? WHERE id = ?');
     this.insertRequest = this.db.prepare(
       `INSERT INTO requests
         (ts, key_id, key_name, model, provider, upstream_model, endpoint, status, ok, stream,
-         prompt_tokens, completion_tokens, total_tokens, latency_ms, error, attempts)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         prompt_tokens, completion_tokens, total_tokens, latency_ms, error, attempts, cost_usd, cached_tokens)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
   }
 
@@ -75,36 +82,36 @@ export class Store {
 
   // ---- API keys ----
 
-  createKey(name) {
+  createKey(name, limits = {}) {
     const token = 'llmux-' + crypto.randomBytes(24).toString('base64url');
     const id = crypto.randomBytes(6).toString('hex');
     const now = Date.now();
     const prefix = token.slice(0, 12);
     this.db
-      .prepare('INSERT INTO keys (id, name, hash, prefix, created_at) VALUES (?, ?, ?, ?, ?)')
-      .run(id, name, hashToken(token), prefix, now);
-    return { id, name, key: token, prefix, created_at: now, disabled: false };
+      .prepare('INSERT INTO keys (id, name, hash, prefix, created_at, limits) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(id, name, hashToken(token), prefix, now, JSON.stringify(limits));
+    return { id, name, key: token, prefix, created_at: now, disabled: false, limits };
   }
 
   listKeys() {
     return this.db
-      .prepare('SELECT id, name, prefix, created_at, last_used_at, disabled FROM keys ORDER BY created_at DESC')
+      .prepare('SELECT id, name, prefix, created_at, last_used_at, disabled, limits FROM keys ORDER BY created_at DESC')
       .all()
-      .map((r) => ({ ...r, disabled: Boolean(r.disabled) }));
+      .map((r) => ({ ...r, disabled: Boolean(r.disabled), limits: JSON.parse(r.limits), today: this.today(r.id) }));
   }
 
   getKey(id) {
     const r = this.db
-      .prepare('SELECT id, name, prefix, created_at, last_used_at, disabled FROM keys WHERE id = ?')
+      .prepare('SELECT id, name, prefix, created_at, last_used_at, disabled, limits FROM keys WHERE id = ?')
       .get(id);
-    return r ? { ...r, disabled: Boolean(r.disabled) } : null;
+    return r ? { ...r, disabled: Boolean(r.disabled), limits: JSON.parse(r.limits) } : null;
   }
 
   updateKey(id, patch) {
     const name = typeof patch.name === 'string' ? patch.name.trim() || null : null;
     const disabled = typeof patch.disabled === 'boolean' ? Number(patch.disabled) : null;
-    this.db.prepare('UPDATE keys SET name = COALESCE(?, name), disabled = COALESCE(?, disabled) WHERE id = ?')
-      .run(name, disabled, id);
+    this.db.prepare('UPDATE keys SET name = COALESCE(?, name), disabled = COALESCE(?, disabled), limits = COALESCE(?, limits) WHERE id = ?')
+      .run(name, disabled, patch.limits ? JSON.stringify(patch.limits) : null, id);
     return this.getKey(id);
   }
 
@@ -124,6 +131,37 @@ export class Store {
 
   // ---- Usage ----
 
+  today(id, midnight = new Date().setHours(0, 0, 0, 0)) {
+    return this.db.prepare(`SELECT COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS tokens,
+      COALESCE(SUM(cost_usd),0) AS usd, COUNT(*) FILTER (WHERE ok=1 AND cost_usd IS NULL) AS unpriced,
+      COUNT(*) FILTER (WHERE ok=1 AND total_tokens=0) AS missing
+      FROM requests WHERE key_id=? AND ts>=?`).get(id, midnight);
+  }
+
+  reserve(id, ts) {
+    if (id === 'admin') return {};
+    const key = this.getKey(id);
+    if (!key || key.disabled) return { error: '密钥已停用' };
+    const { limits } = key;
+    const midnight = new Date(ts).setHours(0, 0, 0, 0);
+    const slot = id + ':' + midnight;
+    const current = this.inflight.get(slot) ?? 0;
+    if (limits.requests || limits.tokens || limits.usd) {
+      const used = this.today(id, midnight);
+      if (limits.requests && used.requests + current >= limits.requests) return { error: '密钥已达到今日请求次数上限' };
+      if (limits.tokens && used.tokens >= limits.tokens) return { error: '密钥已达到今日 Token 上限' };
+      if (limits.usd && used.usd >= limits.usd) return { error: '密钥已达到今日费用预算' };
+      if (limits.tokens && used.missing) return { error: '今日有请求缺少用量，无法核算 Token 限额' };
+      if (limits.usd && used.unpriced) return { error: '今日有请求未计价，无法核算费用预算' };
+    }
+    this.inflight.set(slot, current + 1);
+    return { limits, release: () => {
+      const n = this.inflight.get(slot) - 1;
+      if (n) this.inflight.set(slot, n);
+      else this.inflight.delete(slot);
+    } };
+  }
+
   record(r) {
     this.insertRequest.run(
       r.ts ?? Date.now(),
@@ -141,14 +179,15 @@ export class Store {
       r.total_tokens ?? 0,
       r.latency_ms ?? 0,
       r.error ?? null,
-      r.attempts ?? null,
+      r.attempts ?? null, r.cost_usd ?? null, r.cached_tokens ?? 0,
     );
   }
 
   stats({ from, to, hourly = false, keyId, page = 1 }) {
     const metrics = `COUNT(*) AS requests, SUM(ok) AS successes,
                      SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens,
-                     SUM(total_tokens) AS total_tokens`;
+                     SUM(total_tokens) AS total_tokens, COALESCE(SUM(cost_usd), 0) AS cost_usd,
+                     COUNT(*) FILTER (WHERE ok=1 AND cost_usd IS NULL) AS unpriced`;
     const range = 'FROM requests WHERE ts >= ? AND ts < ?' + (keyId ? ' AND key_id = ?' : '');
     const params = keyId ? [from, to, keyId] : [from, to];
     const grouped = (fields, group, order) => this.db.prepare(
@@ -156,7 +195,7 @@ export class Store {
     ).all(...params);
 
     // Use sums, not rounded model averages, to avoid another scan over the request log.
-    const totals = { requests: 0, successes: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+    const totals = { requests: 0, successes: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost_usd: 0, unpriced: 0 };
     let latency = 0;
     const by_model = grouped('model, SUM(latency_ms) AS latency', 'model', 'requests DESC, model')
       .map(({ latency: ms, ...row }) => {
@@ -170,7 +209,7 @@ export class Store {
     // SQLite selects the name from the row with MAX(ts) for a deleted key.
     const by_key = this.db.prepare(`
       SELECT r.key_id, COALESCE(k.name, r.key_name, 'unknown') AS key_name, k.prefix,
-             r.requests, r.successes, r.prompt_tokens, r.completion_tokens, r.total_tokens
+             r.requests, r.successes, r.prompt_tokens, r.completion_tokens, r.total_tokens, r.cost_usd, r.unpriced
       FROM (SELECT key_id, key_name, MAX(ts), ${metrics} ${range} GROUP BY key_id) r
       LEFT JOIN keys k ON k.id = r.key_id ORDER BY r.requests DESC, r.key_id
     `).all(...params);
@@ -181,7 +220,7 @@ export class Store {
       const size = 20;
       const rows = this.db.prepare(`
         SELECT ts, model, provider, upstream_model, endpoint, status, ok, stream, latency_ms,
-               prompt_tokens, completion_tokens, total_tokens, attempts, error
+               prompt_tokens, completion_tokens, total_tokens, attempts, error, cost_usd, cached_tokens
         ${range} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?
       `).all(...params, size, (page - 1) * size);
       result.recent = { page, pages: Math.max(1, Math.ceil(totals.requests / size)), rows };

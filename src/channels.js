@@ -1,5 +1,53 @@
 import { randomInt } from 'node:crypto';
 
+// Only expose fixed labels. Fetch and parser errors may include upstream data.
+export function upstreamProblem(error) {
+  if (/^HTTP [1-5]\d{2}$/.test(error?.message)) return error.message;
+  if (error?.name === 'TimeoutError') return '请求超时';
+  const code = error?.cause?.code;
+  if (['CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID'].includes(code)) return '上游 TLS 证书不在有效期内';
+  if (['ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'SELF_SIGNED_CERT_IN_CHAIN',
+    'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY'].includes(code)) return '上游 TLS 证书校验失败';
+  if (['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(code)) return '等待上游响应超时';
+  if (code === 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH') return '上游响应长度不符';
+  if (['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) return '连接超时';
+  if (['ENOTFOUND', 'EAI_AGAIN'].includes(code)) return '域名解析失败';
+  if (['ECONNRESET', 'UND_ERR_SOCKET'].includes(code)) return '连接中断';
+  if (['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code)) return '上游连接失败';
+  if (error instanceof SyntaxError) return '上游数据格式错误';
+  switch (error?.message) {
+    case 'Incomplete response': return '上游响应不完整';
+    case 'API error': return apiProblem(error.apiCode) ?? '上游返回错误事件';
+    case 'Upstream metadata too large': return '上游响应过大';
+    case 'Empty catalog': return '返回空列表，已保留上次模型';
+    case 'Invalid model list':
+    case 'Missing model IDs': return '模型列表格式错误';
+    default: return '上游请求失败';
+  }
+}
+
+// Never include a provider's free-form message or unknown code in diagnostics.
+export function apiProblem(code) {
+  switch (code) {
+    case 'invalid_api_key': return '上游密钥无效';
+    case 'insufficient_quota': return '上游额度不足';
+    case 'rate_limit_exceeded': return '上游限流';
+    case 'model_not_found': return '上游找不到模型或未授权';
+    case 'context_length_exceeded': return '输入超过上游上下文长度';
+    case 'unsupported_parameter': return '上游不支持请求参数';
+    case 'server_error': return '上游服务内部错误';
+  }
+}
+
+function checked(value) {
+  if (value?.error || value?.status === 'failed' || ['response.failed', 'error'].includes(value?.type)) {
+    const apiCode = value.error?.code ?? value.response?.error?.code ?? value.code;
+    throw Object.assign(new Error('API error'), { apiCode });
+  }
+  if (value?.type === 'response.incomplete' || value?.status === 'incomplete') throw new Error('Incomplete response');
+  return value;
+}
+
 export function upstreamHeaders(provider) {
   const headers = new Headers({
     'content-type': 'application/json',
@@ -35,16 +83,16 @@ async function upstreamJSON(provider, path, body, timeout) {
       if (!line.startsWith('data:')) continue;
       const data = line.slice(5).trim();
       if (!data || data === '[DONE]') continue;
-      const event = JSON.parse(data);
-      if (event.type === 'response.completed') return event.response;
+      const event = checked(JSON.parse(data));
+      if (event.type === 'response.completed') return checked(event.response);
     }
     throw new Error('Incomplete response');
   }
-  return JSON.parse(text);
+  return checked(JSON.parse(text));
 }
 
 export async function listModels(provider) {
-  const data = await upstreamJSON(provider, '/models', undefined, Math.min(provider.timeout_ms ?? 10000, 10000));
+  const data = await upstreamJSON(provider, '/models', undefined, Math.min(provider.timeout_ms ?? 15000, 15000));
   if (!Array.isArray(data?.data)) throw new Error('Invalid model list');
   const ids = data.data.map(m => m?.id).filter(id => typeof id === 'string' && id.trim() && !/[\x00-\x1f]/.test(id));
   if (!ids.length && data.data.length) throw new Error('Missing model IDs');
@@ -94,7 +142,7 @@ export async function checkQuality(target, timeout) {
 }
 
 /** Two synthetic turns. Never execute a model-supplied tool or pass user data. */
-export async function checkCoding(target, family, timeout) {
+export async function checkCoding(target, family, timeout, attempt = { request_count: 0 }, onRequest) {
   const responses = family === 'responses';
   const call = (input, force) => {
     const fn = {
@@ -104,6 +152,8 @@ export async function checkCoding(target, family, timeout) {
     };
     const tool = responses ? { type: 'function', ...fn } : { type: 'function', function: fn };
     const choice = responses ? { type: 'function', name: fn.name } : { type: 'function', function: { name: fn.name } };
+    attempt.request_count++;
+    onRequest?.();
     return upstreamJSON(target.providerConfig, responses ? '/responses' : '/chat/completions', {
       model: target.model, tools: [tool], tool_choice: force ? choice : 'none',
       ...(responses ? { input, stream: true, store: false, max_output_tokens: 1024 }
@@ -123,10 +173,13 @@ export async function checkCoding(target, family, timeout) {
   const start = performance.now();
   const result = (status, reason) => ({
     status, reason, checked_at: Date.now(), context_chars: input[0].content.length,
-    latency_ms: Math.round((performance.now() - start) / 2),
+    latency_ms: Math.round((performance.now() - start) / attempt.request_count),
   });
   const verify = output => {
     if (output?.error || output?.status === 'failed') throw new Error('API error');
+    if (output?.status === 'incomplete' || output?.choices?.[0]?.finish_reason === 'length') {
+      throw new Error('Incomplete response');
+    }
     if (!output?.model || typeof output.model !== 'string') return result('blocked', '未报告模型名');
     if (!matchesModel(target, output.model)) return { ...result('blocked', '返回模型与请求不符'), mismatch: true };
   };

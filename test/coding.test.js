@@ -4,16 +4,16 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { once } from 'node:events';
+import { listen } from './support/loopback.js';
 import { loadConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
 import { createApp } from '../src/server.js';
+import { upstreamProblem } from '../src/channels.js';
 
 async function local(t, server) {
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  const origin = await listen(server);
   t.after(() => { server.close(); server.closeAllConnections(); });
-  return 'http://127.0.0.1:' + server.address().port;
+  return origin;
 }
 
 async function gateway(t, handler, options = {}) {
@@ -74,6 +74,123 @@ function mockTool({ body, url }, res, bad) {
   res.end(JSON.stringify(reply));
 }
 
+test('upstream diagnostics use fixed labels without echoing response data', () => {
+  const error = new Error('private payload', { cause: { code: 'ETIMEDOUT' } });
+  assert.equal(upstreamProblem(error), '连接超时');
+  assert.equal(upstreamProblem(new SyntaxError('private payload')), '上游数据格式错误');
+  assert.equal(upstreamProblem(new Error('HTTP 403 private payload')), '上游请求失败');
+  assert.equal(upstreamProblem({ cause: { code: 'CERT_HAS_EXPIRED' } }), '上游 TLS 证书不在有效期内');
+});
+
+async function waitForBatch(app) {
+  for (let i = 0; i < 300 && app.router.coding.batch.running; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(app.router.coding.batch.running, false);
+}
+
+test('admin batch only checks explicitly selected unique channels, rejects overlap and separates API families', async t => {
+  const { app, request, requests } = await gateway(t, (item, res) => {
+    setTimeout(() => mockTool(item, res), 100);
+  }, { monitor_verified: true });
+  const batch = (keys, kind = 'responses_stream', token) => request('/admin/batch', { keys, kind }, token);
+  const keys = ['a/model', 'b/model'];
+  assert.equal((await batch(keys, 'responses', 'wrong')).status, 401);
+  for (const invalid of [[], ['unknown'], ['a/model', 'a/model']]) assert.equal((await batch(invalid)).status, 400);
+  assert.equal((await batch(keys, 'embeddings')).status, 400);
+  const start = await batch(keys);
+  assert.equal(start.status, 202);
+  assert.equal((await start.json()).total, 2);
+  assert.equal((await batch(keys)).status, 409);
+  assert.equal((await request('/admin/channel', { action: 'coding', key: keys[0], kind: 'responses' })).status, 409);
+  await waitForBatch(app);
+  const { batch: job } = await (await request('/admin/models?kind=responses')).json();
+  assert.deepEqual([job.completed, job.passed, job.failed, job.requests], [2, 2, 0, 4]);
+  assert.equal(requests.length, 4);
+  assert.ok(requests.every(i => i.url.endsWith('/responses')));
+  assert.equal(app.router.coding.snapshot(app.router.targets.get('a/model'), 'chat').sampling, false);
+  assert.equal(app.router.coding.snapshot(app.router.targets.get('a/model'), 'responses').sampling, true);
+});
+
+test('batch stop skips queued work, masks error bodies and never schedules unverified endpoints', async t => {
+  const held = [];
+  const { app, request, requests } = await gateway(t, (_, res) => held.push(res),
+    { monitor_verified: true, models: { agent: ['a/first', 'a/second', 'b/third', 'b/last'] } });
+  const keys = [...app.router.targets.keys()];
+  const job = await (await request('/admin/batch', { kind: 'chat', keys })).json();
+  assert.equal((await request('/admin/batch', { stop: 'wrong' })).status, 409);
+  assert.equal((await request('/admin/batch', { stop: job.id })).status, 200);
+  for (let i = 0; i < 100 && held.length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(held.length, 2);
+  assert.equal(app.router.coding.batch.requests, 2);
+  held[0].writeHead(403).end('sensitive');
+  held[1].end('{"error":{"code":"insufficient_quota","message":"sensitive"}}');
+  await waitForBatch(app);
+  const result = app.router.coding.batch;
+  assert.deepEqual([result.completed, result.failed, result.skipped, result.requests], [2, 2, 2, 2]);
+  assert.deepEqual(result.errors.map(e => e.reason).sort(), ['HTTP 403', '上游额度不足']);
+  assert.doesNotMatch(JSON.stringify(result), /sensitive/);
+  assert.equal(app.router.coding.queued.size, 0);
+  assert.equal((await request('/admin/batch', { stop: job.id })).status, 409);
+  await app.router.coding.sample(Date.now() + 2 * 86400000);
+  assert.equal(requests.length, 2);
+});
+
+test('each check reports its own request count and retains the last verdict after transport errors', async t => {
+  let mode = 'pass';
+  const { app, requests, request } = await gateway(t, (item, res) => {
+    if (mode === 'denied') return res.writeHead(403).end('private payload');
+    if (mode === 'interrupted' && item.body.tool_choice === 'none') {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      return res.end('data: {"type":"response.incomplete","message":"private payload"}\n\n');
+    }
+    mockTool(item, res);
+  }, { require_coding: true });
+  const target = app.router.targets.get('a/model');
+  const check = () => app.router.coding.run(target, 'responses');
+  const good = await check();
+  assert.equal(good.request_count, 2);
+  assert.equal(good.status, 'passed');
+  mode = 'denied';
+  const denied = await check();
+  assert.equal(denied.request_count, 1);
+  assert.equal(denied.error, 'HTTP 403');
+  mode = 'interrupted';
+  const interrupted = await check();
+  assert.equal(interrupted.request_count, 2);
+  assert.equal(interrupted.error, '上游响应不完整');
+  assert.equal(interrupted.checked_at, good.checked_at);
+  assert.equal(interrupted.status, 'passed');
+  assert.equal(requests.length, 5);
+  app.reload();
+  const models = await (await request('/admin/models?kind=responses')).text();
+  assert.doesNotMatch(models, /private payload/);
+  assert.match(models, /上游响应不完整/);
+});
+
+test('coding timings order cold starts without overriding live speed, manual order or cooldown', async t => {
+  const { app, requests } = await gateway(t, () => {}, { require_coding: true,
+    models: { agent: ['a/model', 'b/model'], fixed: { strategy: 'ordered', targets: ['a/model', 'b/model'] } } });
+  const { router } = app;
+  for (const target of router.targets.values()) {
+    const first = target.provider === 'a';
+    router.coding.save(target, 'responses', { status: 'passed', latency_ms: first ? 4000 : 2000 });
+    router.coding.save(target, 'chat', { status: 'passed', latency_ms: first ? 1000 : 3000 });
+  }
+  const preferred = () => router.candidates('agent', 'responses_stream')[0].provider;
+  assert.equal(preferred(), 'b');
+  assert.equal(router.candidates('agent', 'chat')[0].provider, 'a');
+  assert.equal(router.candidates('fixed', 'responses')[0].provider, 'a');
+  router.failure('b/model', 'busy');
+  assert.equal(preferred(), 'a');
+  router.success('b/model', 'responses_stream', 100);
+  assert.equal(preferred(), 'a');
+  router.success('a/model', 'responses_stream', 250);
+  assert.equal(preferred(), 'b');
+  router.success('a/model', 'responses_stream', 10);
+  router.success('b/model', 'responses_stream', 1000);
+  assert.equal(preferred(), 'a');
+  assert.equal(requests.length, 0);
+});
+
 test('coding checks are endpoint-specific, bounded and isolated from customer traffic', async t => {
   let bad = false;
   const { app, request, requests, store } = await gateway(t, (item, res) => mockTool(item, res, bad), { require_coding: true });
@@ -89,14 +206,13 @@ test('coding checks are endpoint-specific, bounded and isolated from customer tr
   assert.equal(router.candidates('agent', 'responses_stream').length, 0);
   await router.coding.run(target, 'responses');
   assert.equal(router.candidates('agent', 'responses_stream').length, 1);
-  const later = Date.now() + 7 * 3600000;
+  const later = Date.now() + 25 * 3600000;
   await router.coding.sample(later);
   assert.equal(requests.length, 4);
   await action('sample_on', 'chat');
-  await action('sample_on', 'responses');
+  assert.equal(router.coding.snapshot(target, 'responses').sampling, false);
   bad = true;
   await router.coding.sample(later);
-  await router.coding.sample(later + 1000);
   assert.equal(requests.length, 5);
   assert.equal(router.candidates('agent', 'chat').length, 0);
   assert.equal(router.candidates('agent', 'responses').length, 1);
@@ -163,4 +279,83 @@ test('panel keys persist securely, cannot replace fixed keys and are never retur
   assert.equal(requests[0].auth, 'Bearer test-value');
   assert.equal((await set('manual', '')).status, 200);
   assert.equal((await request('/v1/chat/completions', { model: 'other' })).status, 503);
+});
+
+test('active failures pause only the affected model and family, verify immediately, then recover after five hours', async t => {
+  let down = true;
+  const { app, request, requests } = await gateway(t, (item, res) => {
+    if (item.url.startsWith('/a/') && down) return res.writeHead(503).end('private');
+    if (item.body.tools) return mockTool(item, res);
+    res.end('{"model":"model","id":"test"}');
+  }, { monitor_verified: true, require_coding: true });
+  const router = app.router;
+  const target = router.targets.get('a/model');
+  for (const t of router.targets.values()) {
+    for (const family of ['chat', 'responses']) router.coding.save(t, family,
+      { status: 'passed', attempted_at: Date.now(), sampling: false });
+  }
+  const post = () => request('/v1/responses', { model: 'agent', input: 'customer' });
+  assert.equal((await post()).headers.get('x-llmux-provider'), 'b');
+  assert.equal(router.candidates('agent', 'responses').length, 1);
+  assert.equal(router.candidates('agent', 'chat').length, 2);
+  for (let n = 0; n < 100 && router.coding.pending.size; n++) await new Promise(r => setTimeout(r, 10));
+  assert.equal(requests.length, 3);
+  const check = router.coding.snapshot(target, 'responses');
+  assert.equal(check.error, 'HTTP 503');
+  assert.ok(check.next_at >= check.attempted_at + 5 * 3600000);
+  assert.ok(!JSON.stringify(requests.find(r => r.body.tools)).includes('customer'));
+  app.reload();
+  const next = app.router;
+  await next.coding.sample(check.next_at - 1);
+  assert.equal(requests.length, 3);
+  assert.equal(next.candidates('agent', 'responses').length, 1);
+  down = false;
+  await next.coding.sample(check.next_at);
+  assert.equal(requests.length, 5);
+  assert.equal(next.candidates('agent', 'responses').length, 2);
+  assert.equal(next.coding.snapshot(target, 'responses').paused, false);
+  assert.equal(next.coding.setSampling(target, 'responses', false), true);
+  assert.equal(next.coding.snapshot(target, 'responses').next_at, null);
+});
+
+test('automatic checks are daily for verified targets and skip untested endpoints', async t => {
+  const { app, requests } = await gateway(t, (item, res) => mockTool(item, res), { monitor_verified: true });
+  const { router } = app;
+  const target = router.targets.get('a/model');
+  const now = Date.now();
+  router.coding.save(target, 'responses', { status: 'passed', attempted_at: now });
+  await router.coding.sample(now + 86400000 - 1);
+  assert.equal(requests.length, 0);
+  await router.coding.sample(now + 86400000);
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].url, '/a/responses');
+  assert.equal(router.coding.snapshot(target, 'chat').next_at, null);
+});
+
+test('resetting a model mismatch invalidates previous coding passes and never revives old checks', async t => {
+  const { app, request, requests } = await gateway(t, () => {}, { require_coding: true, monitor_verified: true });
+  const { router } = app;
+  const target = router.targets.get('a/model');
+  for (const family of ['chat', 'responses']) router.coding.save(target, family, { status: 'passed' });
+  router.coding.setSampling(target, 'chat', false);
+  router.blockMismatch(target);
+  router.failure('a/model', 'late failure', 'responses');
+  assert.equal(router.coding.pending.size, 0);
+  assert.equal((await request('/admin/channel', { action: 'reset', key: 'a/model' })).status, 200);
+  app.reload();
+  for (const family of ['chat', 'responses']) {
+    assert.equal(app.router.candidates('agent', family).length, 0);
+    assert.equal(app.router.coding.snapshot(target, family).sampling, false);
+  }
+  assert.equal(app.router.coding.get(target, 'chat').opt_in, false);
+  assert.equal(requests.length, 0);
+});
+
+test('the dedicated API listener never accepts an admin key or serves the panel', async t => {
+  const { app, store } = await gateway(t, () => {});
+  const base = await local(t, http.createServer(app.apiHandler));
+  const call = (path, key) => fetch(base + path, { headers: { authorization: 'Bearer ' + key } });
+  for (const path of ['/', '/admin/models', '/health', '/ui/app.js']) assert.equal((await call(path, 'demo')).status, 404);
+  assert.equal((await call('/v1/models', 'demo')).status, 401);
+  assert.equal((await call('/v1/models', store.createKey('client').key)).status, 200);
 });

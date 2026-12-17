@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { listen } from './support/loopback.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import http from 'node:http';
@@ -9,12 +9,6 @@ import { loadConfig, normalizeConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
 import { createApp } from '../src/server.js';
 import { createUsageTap } from '../src/proxy.js';
-
-async function listen(server) {
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
-  return 'http://127.0.0.1:' + server.address().port;
-}
 
 async function setup(t, handler = () => {}, overrides = {}) {
   const calls = [];
@@ -105,7 +99,10 @@ test('missing credentials are skipped and cannot obscure the last upstream failu
   const result = await post({ model: 'fast' });
   assert.equal(result.status, 503);
   assert.equal(result.headers.get('x-llmux-attempts'), '1');
-  assert.equal(await result.text(), 'maintenance');
+  const { error } = await result.json();
+  assert.equal(error.code, 'upstream_unavailable');
+  assert.match(error.message, /上游网关状态异常.*HTTP 503/);
+  assert.doesNotMatch(error.message, /maintenance/);
   const missing = await post({ model: 'missing' });
   assert.equal(missing.status, 503);
   assert.equal(missing.headers.get('x-llmux-attempts'), '0');
@@ -142,6 +139,30 @@ test('a partial stream is a single failure and is never replayed', async t => {
   assert.equal(calls[0].body.stream_options.include_usage, false);
   assert.equal(app.router.snapshot()[0].targets[0].ready, false);
   assert.equal(summary().errors, 1);
+});
+
+test('idle SSE after content returns a clear failure without replaying the stream', async t => {
+  const { post, calls, summary } = await setup(t, (_, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[{"delta":{"content":"first"}}]}\n\n');
+  }, { stream_idle_ms: 80 });
+  const result = await post({ model: 'fast', stream: true });
+  const text = await result.text();
+  assert.match(text, /first/);
+  assert.match(text, /stream_interrupted/);
+  assert.match(text, /上游流式响应等待超时/);
+  assert.equal(calls.length, 1);
+  assert.equal(summary().errors, 1);
+});
+
+test('the first event deadline skips heartbeats when a fallback exists', async t => {
+  const { post, calls } = await setup(t, (_, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(':' + ' '.repeat(70000) + '\n\ndata: {"type":"response.created"}\n\n');
+  }, { first_byte_timeout_ms: 100 });
+  const response = await post({ model: 'fast', stream: true }, '/v1/responses');
+  assert.equal((await response.json()).model, 'backup');
+  assert.equal(calls.length, 2);
 });
 
 test('cancelling a streamed request records 499 without cooling the target', async t => {
@@ -256,4 +277,67 @@ test('malformed HTTP 200 responses are retried and cannot earn a fast latency sa
   assert.equal(main.failures, 3);
   assert.equal(main.latency_ms, null);
   assert.equal(main.quality.status, 'unknown');
+});
+
+test('a failed SSE response before any output switches to a healthy provider', async t => {
+  const { post, calls } = await setup(t, (_, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: {"type":"response.created"}\n\ndata: {"type":"response.failed","response":{"error":{"message":"private"}}}\n\n');
+  });
+  const response = await post({ model: 'fast', stream: true }, '/v1/responses');
+  assert.equal(calls.length, 2);
+  assert.equal((await response.json()).model, 'backup');
+});
+
+test('request errors wrapped in HTTP 200 do not suspend verified routes or trigger paid checks', async t => {
+  const { app, calls, post } = await setup(t, (_, res, body) => {
+    if (!body.stream) return res.end('{"error":{"code":"unsupported_parameter","message":"private"}}');
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: {"type":"response.failed","response":{"error":{"code":"context_length_exceeded"}}}\n\n');
+  }, { monitor_verified: true });
+  const main = app.router.targets.get('api/main');
+  app.router.coding.save(main, 'responses', { status: 'passed', attempted_at: Date.now() });
+  const stream = await post({ model: 'fast', input: 'a', stream: true }, '/v1/responses');
+  assert.equal((await stream.json()).model, 'backup');
+  const rejected = await post({ model: 'one', input: 'b' }, '/v1/responses');
+  assert.equal(rejected.status, 400);
+  const detail = await rejected.text();
+  assert.match(detail, /unsupported_parameter/);
+  assert.doesNotMatch(detail, /private/);
+  assert.equal(app.router.eligible(main, 'responses'), true);
+  assert.equal(app.router.coding.pending.size, 0);
+  assert.equal(calls.length, 3);
+});
+
+test('daily key limits validate, count pending requests and reject unpriced models before forwarding', async t => {
+  const { request, post, calls, store, app } = await setup(t, (_, res) =>
+    res.end('{"model":"main","usage":{"prompt_tokens":500,"completion_tokens":50,"prompt_tokens_details":{"cached_tokens":100}}}'));
+  const create = limits => post({ name: 'limited', limits }, '/admin/keys');
+  for (const bad of [null, { tokens: -1 }, { usd: '10' }, { requests: 0.5 }, { invalid: 5 }]) {
+    assert.equal((await create(bad)).status, 400);
+  }
+  const { id, key } = await (await create({ requests: 1 })).json();
+  const set = limits => request('/admin/keys/' + id, { method: 'PATCH', body: { limits } });
+  const call = () => request('/v1/chat/completions', { key, method: 'POST', body: { model: 'one' } });
+  const pending = store.reserve(id, Date.now());
+  assert.equal((await call()).status, 429);
+  pending.release();
+  await set({ usd: 0.001 });
+  assert.equal((await (await call()).json()).error.code, 'price_unavailable');
+  assert.equal(calls.length, 0);
+  app.pricing.models.rates = { main: { input: 2, output: 8, cache_read: 0.5 } };
+  assert.equal((await call()).status, 200);
+  assert.equal(store.today(id).usd, 0.00125);
+  assert.equal(store.today(id).tokens, 550);
+  assert.equal((await call()).status, 429);
+  await set({ tokens: 550 });
+  assert.equal((await call()).status, 429);
+  await set({ requests: 1 });
+  assert.equal((await call()).status, 429);
+  assert.equal(calls.length, 1);
+  await set({});
+  assert.equal((await call()).status, 200);
+  const stats = await (await request('/admin/stats?key_id=' + id)).json();
+  assert.equal(stats.totals.cost_usd, 0.0025);
+  assert.equal(stats.recent.rows[0].cached_tokens, 100);
 });

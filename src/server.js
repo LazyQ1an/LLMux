@@ -10,7 +10,10 @@ import { familyOf } from './coding.js';
 import { withProviderKeys, saveProviderKey } from './provider-keys.js';
 import { forwardRequest, errorBody, normalizeUsage } from './proxy.js';
 
-export const VERSION = '0.2.0';
+import { Pricing, estimate } from './pricing.js';
+import { upstreamProblem } from './channels.js';
+
+export const VERSION = '0.3.0';
 const MAX_BODY = 16 * 1024 * 1024;
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const STATIC_ROUTES = {
@@ -72,6 +75,12 @@ function validName(name) {
   return typeof name === 'string' && name.trim().length > 0 && name.trim().length <= 100;
 }
 
+function validLimits(value) {
+  return value && typeof value === 'object' && !Array.isArray(value) && Object.entries(value).every(([k, v]) =>
+    ['requests', 'tokens', 'usd'].includes(k) && Number.isFinite(v) && v >= 0 &&
+    v <= Number.MAX_SAFE_INTEGER && (k === 'usd' || Number.isSafeInteger(v)));
+}
+
 function readJson(req) {
   return new Promise((resolve) => {
     const chunks = [];
@@ -110,8 +119,12 @@ export function createApp({ config, configPath, store }) {
   let router = new Router(cfg, store);
   let ready = cfg.auto_discover ? router.sync() : Promise.resolve();
   const startedAt = Date.now();
+  const pricing = new Pricing(store);
+  const refreshPrices = () => pricing.refresh(cfg).catch(() => console.error('Price refresh failed'));
+  refreshPrices();
 
   function reload() {
+    if (router.coding.batch?.running) throw new Error('请先等待或停止一键巡检');
     const next = withProviderKeys(loadConfig(configPath));
     if (next.db !== cfg.db) {
       throw new Error(`db path cannot change on reload (configured: ${next.db})`);
@@ -156,6 +169,14 @@ export function createApp({ config, configPath, store }) {
     }
 
     const ts = Date.now();
+    const quota = store.reserve(keyInfo.id, ts);
+    if (quota.error) return sendJson(res, 429, jsonError(quota.error, 'insufficient_quota', 'daily_limit'));
+    try {
+      return await relay({ res, url, keyInfo, body, model, endpoint, stream, active, ts, quota });
+    } finally { quota.release?.(); }
+  }
+
+  async function relay({ res, url, keyInfo, body, model, endpoint, stream, active, ts, quota }) {
     const clientAc = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) clientAc.abort();
@@ -163,6 +184,7 @@ export function createApp({ config, configPath, store }) {
 
     const result = await forwardRequest({
       router: active,
+      priced: quota.limits?.usd ? id => pricing.rate(id) : null,
       binding: endpoint === '/responses' && body.previous_response_id != null
         ? store.responseTarget(keyInfo.id, model, body.previous_response_id) : undefined,
       stream,
@@ -186,7 +208,7 @@ export function createApp({ config, configPath, store }) {
     const target = result.target ?? result.error?.target;
     const record = (status, ok, error, usage) => store.record({
       ...baseRecord, provider: target?.provider, upstream_model: target?.model,
-      status, ok, error, latency_ms: elapsed(), ...usage,
+      status, ok, error, latency_ms: elapsed(), ...usage, cost_usd: estimate(pricing.rate(target?.model), usage),
     });
     if (result.aborted || clientAc.signal.aborted) return record(499, false, 'client disconnected');
 
@@ -197,6 +219,7 @@ export function createApp({ config, configPath, store }) {
       linkHeaders['x-llmux-target'] = header(target.key);
     }
     if (result.error) {
+      if (result.error.status === 429 && !result.attempts) return sendRaw(res, 429, 'application/json', result.error.body, linkHeaders);
       const { status, body } = result.error;
       sendRaw(res, status, 'application/json', body, linkHeaders);
       return record(status, false, result.error.reason ?? 'all targets failed');
@@ -230,16 +253,27 @@ export function createApp({ config, configPath, store }) {
       if (!res.write(chunk)) await once(res, 'drain', { signal: clientAc.signal });
     };
     let interrupted = false;
+    let idle = false;
+    let idleTimer;
+    const arm = () => {
+      if (active.config.stream_idle_ms) idleTimer = setTimeout(() => {
+        idle = true;
+        result.cancel();
+      }, active.config.stream_idle_ms).unref();
+    };
     try {
       await write(firstChunk);
+      arm();
       for await (const chunk of response.body) {
+        clearTimeout(idleTimer);
         tap.push(chunk);
         if (tap.mismatch) break;
         await write(chunk);
+        arm();
       }
     } catch {
       interrupted = true;
-    }
+    } finally { clearTimeout(idleTimer); }
     const end = tap.finish();
     if (tap.mismatch) {
       active.blockMismatch(target);
@@ -248,10 +282,15 @@ export function createApp({ config, configPath, store }) {
     }
     if (clientAc.signal.aborted) return record(499, false, 'client disconnected mid-stream', end.usage);
     if (interrupted || !end.ok) {
-      active.failure(target.key, 'stream interrupted or incomplete');
-      if (interrupted) res.destroy();
-      else res.end();
-      return record(status, false, 'stream interrupted or incomplete', end.usage);
+      const reason = idle ? '上游流式响应等待超时' : tap.malformed ? '上游流式响应格式错误' :
+        tap.incomplete ? '模型输出未完成，可能已达生成上限' : tap.problem ?? '上游流式响应中断';
+      if (!tap.incomplete && !tap.inputError) active.failure(target.key, reason, result.kind);
+      if ((!tap.failed || tap.malformed) && !res.destroyed) {
+        const event = { type: 'error', ...jsonError('上游网关状态异常，' + reason + '，请重试。', 'upstream_error', 'stream_interrupted') };
+        res.write('\n\ndata: ' + JSON.stringify(event) + '\n\n');
+      }
+      res.end();
+      return record(status, false, reason, end.usage);
     }
     success(end.responseId);
     res.end();
@@ -263,7 +302,7 @@ export function createApp({ config, configPath, store }) {
     const method = req.method;
 
     if (method === 'GET' && pathname === '/admin/keys') {
-      return sendJson(res, 200, { keys: store.listKeys() });
+      return sendJson(res, 200, { keys: store.listKeys(), pricing: pricing.info() });
     }
     if (method === 'POST' && pathname === '/admin/keys') {
       const parsed = await readJson(req);
@@ -272,8 +311,9 @@ export function createApp({ config, configPath, store }) {
       if (!value || typeof value !== 'object' || Array.isArray(value) || ('name' in value && !validName(value.name))) {
         return sendJson(res, 400, jsonError('expected a name (1-100 characters) or an empty object'));
       }
+      if ('limits' in value && !validLimits(value.limits)) return sendJson(res, 400, jsonError('每日限额格式不正确'));
       const name = value.name?.trim() ?? `key-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}`;
-      return sendJson(res, 201, store.createKey(name));
+      return sendJson(res, 201, store.createKey(name, value.limits));
     }
 
     const keyMatch = /^\/admin\/keys\/([^/]+)$/.exec(pathname);
@@ -283,10 +323,11 @@ export function createApp({ config, configPath, store }) {
         const parsed = await readJson(req);
         if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
         const patch = parsed.value;
-        if (!patch || typeof patch !== 'object' || (!('name' in patch) && !('disabled' in patch)) ||
+        if (!patch || typeof patch !== 'object' || (!('name' in patch) && !('disabled' in patch) && !('limits' in patch)) ||
+            ('limits' in patch && !validLimits(patch.limits)) ||
             ('disabled' in patch && typeof patch.disabled !== 'boolean') ||
             ('name' in patch && !validName(patch.name))) {
-          return sendJson(res, 400, jsonError('expected a name (1-100 characters) or disabled (boolean)'));
+          return sendJson(res, 400, jsonError('请检查密钥名称（1 至 100 个字符）、启用状态或每日限额格式。'));
         }
         const updated = store.updateKey(id, patch);
         return updated ? sendJson(res, 200, updated) : sendJson(res, 404, jsonError('key not found', 'invalid_request_error', 'not_found'));
@@ -299,13 +340,16 @@ export function createApp({ config, configPath, store }) {
     }
 
     if (method === 'GET' && pathname === '/admin/models') {
-      await ready;
+      if (!router.modelIds().length) await ready;
       const kind = url.searchParams.get('kind') ?? 'chat';
       if (!['chat', 'chat_stream', 'responses', 'responses_stream', 'embeddings'].includes(kind)) {
         return sendJson(res, 400, jsonError('unknown route type'));
       }
       return sendJson(res, 200, {
-        models: router.snapshot(kind), providers: router.providers(), require_verified: cfg.require_verified,
+        models: router.snapshot(kind).map(m => ({ ...m, targets: m.targets.map(t =>
+          ({ ...t, price: pricing.rate(t.upstream_model) })) })),
+        providers: router.providers(), require_verified: cfg.require_verified, monitor_verified: cfg.monitor_verified,
+        probe_minutes: cfg.probe_minutes, pricing: pricing.info(), api_base: cfg.api_base, batch: router.coding.batch,
         require_coding: cfg.require_coding, kind,
       });
     }
@@ -318,6 +362,7 @@ export function createApp({ config, configPath, store }) {
         return sendJson(res, 400, jsonError('请确认网关名称和密钥格式。配置文件中的密钥需在服务器修改。'));
       }
       try {
+        if (router.coding.batch?.running) return sendJson(res, 409, jsonError('请先等待或停止一键巡检'));
         saveProviderKey(cfg, provider, key);
         reload();
         await ready;
@@ -329,6 +374,25 @@ export function createApp({ config, configPath, store }) {
     if (method === 'POST' && pathname === '/admin/discover') {
       await router.sync();
       return sendJson(res, 200, { models: router.modelIds().length, providers: router.providers() });
+    }
+    if (method === 'POST' && pathname === '/admin/batch') {
+      const parsed = await readJson(req);
+      if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
+      const { keys, kind, stop } = parsed.value ?? {};
+      const checks = router.coding;
+      if (stop) {
+        if (checks.batch?.id !== stop || !checks.batch.running) return sendJson(res, 409, jsonError('巡检已结束或任务已变化，请刷新'));
+        checks.batch.stopping = true;
+        return sendJson(res, 200, checks.batch);
+      }
+      if (checks.batch?.running || checks.pending.size) return sendJson(res, 409, jsonError('当前有质检任务运行中'));
+      if (!['chat', 'chat_stream', 'responses', 'responses_stream'].includes(kind) ||
+          !Array.isArray(keys) || keys.length < 1 || keys.length > 1000 || new Set(keys).size !== keys.length ||
+          keys.some(key => typeof key !== 'string' || !router.targets.has(key))) {
+        return sendJson(res, 400, jsonError('请选择 1 至 1000 条不同的有效渠道'));
+      }
+      checks.runBatch(keys, familyOf(kind)).catch(() => console.error('Batch check failed'));
+      return sendJson(res, 202, checks.batch);
     }
     if (method === 'POST' && pathname === '/admin/channel') {
       const parsed = await readJson(req);
@@ -343,6 +407,9 @@ export function createApp({ config, configPath, store }) {
         }
         const family = familyOf(kind);
         if (action === 'coding') {
+          if (router.coding.batch?.running || router.coding.snapshot(target, family).checking) {
+            return sendJson(res, 409, jsonError('正在执行质检，请勿重复发起'));
+          }
           if (!cfg.providers[target.provider].api_key) return sendJson(res, 400, jsonError('缺少上游密钥'));
           router.coding.run(target, family).catch(() => console.error('Coding check failed'));
           return sendJson(res, 202, { checking: true });
@@ -356,14 +423,18 @@ export function createApp({ config, configPath, store }) {
       if (action === 'check') {
         try {
           return sendJson(res, 200, await router.check(target));
-        } catch {
-          return sendJson(res, 502, jsonError('质检未完成，请检查渠道是否支持对话接口并稍后重试。原结果保留。'));
+        } catch (e) {
+          return sendJson(res, 502, jsonError('基础质检未完成 · ' + upstreamProblem(e) + '。原结果保留。'));
         }
       }
       if (action === 'disable' || action === 'enable') {
         return sendJson(res, 200, router.setQuality(target, { disabled: action === 'disable' }));
       }
       if (action === 'reset' && router.quality(target).status === 'blocked') {
+        if (['chat', 'responses'].some(f => router.coding.snapshot(target, f).checking)) {
+          return sendJson(res, 409, jsonError('请等待正在进行的编程质检结束'));
+        }
+        router.coding.reset(target);
         return sendJson(res, 200, router.setQuality(target, { status: 'unknown' }));
       }
       return sendJson(res, 400, jsonError('unknown action'));
@@ -404,7 +475,7 @@ export function createApp({ config, configPath, store }) {
       const stats = store.stats({ from, to, hourly: dates.length === 1, keyId, page });
       const range = { from: new Date(from).toISOString(), to: new Date(to).toISOString() };
       if (dates.length) range.dates = dates;
-      return sendJson(res, 200, { range, ...stats });
+      return sendJson(res, 200, { range, ...stats, pricing: pricing.info() });
     }
 
     if (method === 'POST' && pathname === '/admin/reload') {
@@ -420,13 +491,14 @@ export function createApp({ config, configPath, store }) {
     return sendJson(res, 404, jsonError('not found', 'invalid_request_error', 'not_found'));
   }
 
-  async function handler(req, res) {
+  async function handler(req, res, apiOnly = false) {
     res.setHeader('x-content-type-options', 'nosniff');
     res.setHeader('cache-control', 'no-store');
     res.setHeader('content-security-policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     const url = URL.parse(req.url, 'http://localhost');
     if (!url) return sendJson(res, 400, jsonError('invalid request URL'));
     const { pathname } = url;
+    if (apiOnly && !pathname.startsWith('/v1/')) return sendJson(res, 404, jsonError('not found'));
 
     if (req.method === 'GET' && Object.hasOwn(STATIC_ROUTES, pathname)) {
       const [file, type] = STATIC_ROUTES[pathname];
@@ -453,7 +525,7 @@ export function createApp({ config, configPath, store }) {
     }
 
     const token = bearer(req);
-    const isAdmin = Boolean(token) && safeEqual(token, adminKey.key);
+    const isAdmin = !apiOnly && Boolean(token) && safeEqual(token, adminKey.key);
     if (pathname === '/admin' || pathname.startsWith('/admin/')) {
       if (!isAdmin) {
         return sendJson(res, 401, jsonError('invalid admin key', 'authentication_error'), { 'www-authenticate': 'Bearer' });
@@ -472,7 +544,7 @@ export function createApp({ config, configPath, store }) {
       }
 
       if (pathname === '/v1/models' && req.method === 'GET') {
-        await ready;
+        if (!router.modelIds().length) await ready;
         const created = Math.floor(startedAt / 1000);
         return sendJson(res, 200, {
           object: 'list',
@@ -490,16 +562,22 @@ export function createApp({ config, configPath, store }) {
     return sendJson(res, 404, jsonError('not found', 'invalid_request_error', 'not_found'));
   }
 
-  const server = http.createServer((req, res) => {
-    handler(req, res).catch(err => {
+  const serve = apiOnly => (req, res) => {
+    handler(req, res, apiOnly).catch(err => {
       console.error('Request failed:', err.message);
       if (res.headersSent) res.destroy();
       else sendJson(res, 500, jsonError('internal server error', 'api_error'));
     });
-  });
+  };
+  const server = http.createServer(serve(false));
   const sampling = setInterval(() => {
+    if (cfg.probe_minutes && cfg.auto_discover) router.sync(true).catch(() => console.error('Probe failed'));
+    refreshPrices();
     router.coding.sample().catch(() => console.error('Scheduled check failed'));
   }, 60_000).unref();
-  server.once('close', () => clearInterval(sampling));
-  return { server, get router() { return router; }, get ready() { return ready; }, adminKey, reload, getConfig: () => cfg };
+  server.once('close', () => {
+    clearInterval(sampling);
+    router.retired = true;
+  });
+  return { server, apiHandler: serve(true), pricing, get router() { return router; }, get ready() { return ready; }, adminKey, reload, getConfig: () => cfg };
 }

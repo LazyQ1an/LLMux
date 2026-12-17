@@ -1,5 +1,5 @@
 import { hashToken } from './db.js';
-import { listModels, checkQuality } from './channels.js';
+import { listModels, checkQuality, upstreamProblem } from './channels.js';
 import { CodingChecks, familyOf } from './coding.js';
 
 const SAMPLE_TTL = 10 * 60_000;
@@ -51,31 +51,48 @@ export class Router {
 
   providers() {
     return Object.fromEntries(Object.entries(this.config.providers).map(([name, p]) => {
-      const { catalog, error } = this.sources.get(name);
+      const { catalog, error, lastAttempt, tries } = this.sources.get(name);
       return [name, {
         base_url: p.base_url, has_api_key: Boolean(p.api_key), key_managed: Boolean(p.key_managed), discover: p.discover,
         count: catalog?.models.length ?? null, synced_at: catalog?.ts ?? null, error: error ?? null,
+        probe_ms: catalog?.ms ?? null, attempted_at: lastAttempt, tries,
       }];
     }));
   }
 
-  async sync() {
+  async sync(periodic = false) {
     if (this.syncing) return this.syncing;
     const jobs = [...this.sources].filter(([name]) => {
       const p = this.config.providers[name];
-      return p.discover && p.api_key;
+      const source = this.sources.get(name);
+      return p.discover && p.api_key && (!periodic || !source.next || source.next <= Date.now());
     });
     const worker = async () => {
-      while (jobs.length) {
+      while (jobs.length && !this.retired) {
         const [name, source] = jobs.shift();
-        try {
-          const models = await listModels(this.config.providers[name]);
-          const catalog = { models, ts: Date.now() };
-          this.store?.setMeta('catalog:' + source.id, JSON.stringify(catalog));
-          source.catalog = catalog;
-          source.error = null;
-        } catch (err) {
-          source.error = /^HTTP \d+$/.test(err.message) ? err.message : '同步失败';
+        const period = (this.config.probe_minutes || 5) * 60000;
+        for (let attempt = 1; attempt <= 3 && !this.retired; attempt++) {
+          source.lastAttempt = Date.now();
+          source.tries = attempt;
+          try {
+            const models = await listModels(this.config.providers[name]);
+            if (this.retired) return;
+            if (!models.length && source.catalog?.models.length) throw new Error('Empty catalog');
+            const catalog = { models, ts: Date.now(), ms: Date.now() - source.lastAttempt };
+            this.store?.setMeta('catalog:' + source.id, JSON.stringify(catalog));
+            source.catalog = catalog;
+            source.error = null;
+            source.next = source.lastAttempt + period;
+            break;
+          } catch (err) {
+            source.error = upstreamProblem(err);
+            source.next = source.lastAttempt + Math.min(period, 2 * 60000);
+            if (/^HTTP 4/.test(source.error) && source.error !== 'HTTP 408') {
+              source.next = Date.now() + Math.max(period, 15 * 60000);
+              break;
+            }
+            if (attempt < 3) await new Promise(r => setTimeout(r, attempt * 350 + Math.random() * 250));
+          }
         }
       }
     };
@@ -132,7 +149,7 @@ export class Router {
     if (!this.config.providers[t.provider].api_key || quality.disabled || quality.status === 'blocked') return false;
     if (kind === 'embeddings') return true;
     const result = this.coding.get(t, familyOf(kind));
-    if (result?.status === 'blocked') return false;
+    if (result?.paused || result?.status === 'blocked') return false;
     if (this.config.require_coding) return result?.status === 'passed';
     return !this.config.require_verified || quality.status === 'passed' || result?.status === 'passed';
   }
@@ -147,16 +164,22 @@ export class Router {
       const providerConfig = this.config.providers[t.provider];
       const sample = s?.samples?.[kind];
       const fresh = sample && now - sample.at < SAMPLE_TTL;
+      const check = kind === 'embeddings' ? null : this.coding.get(t, familyOf(kind));
+      const verified = quality.status === 'passed' || check?.status === 'passed';
+      // Compare synthetic turn times only between channels without live samples.
+      const checkMs = !fresh && check?.status === 'passed' && !check.error ? check.latency_ms : null;
       const eligible = this.eligible(t, kind);
       const ready = !s?.cooldownUntil || s.cooldownUntil <= now;
-      return { ...t, key, order, providerConfig, quality, eligible, ready, latency_ms: fresh ? Math.round(sample.ms) : null };
+      return { ...t, key, order, providerConfig, quality, eligible, ready, verified, checkMs,
+        latency_ms: fresh ? Math.round(sample.ms) : null };
     });
     // Try one unsampled target at a time using ordinary traffic. Never race a
     // user's prompt across providers. A failed quality check is a hard veto.
     return ranked.sort((a, b) =>
       Number(b.eligible) - Number(a.eligible) || Number(b.ready) - Number(a.ready) ||
-      (fastest && (Number(b.quality.status === 'passed') - Number(a.quality.status === 'passed') ||
-        (a.latency_ms ?? -1) - (b.latency_ms ?? -1))) || 0);
+      (fastest && (Number(b.verified) - Number(a.verified) ||
+        (a.latency_ms ?? -1) - (b.latency_ms ?? -1) ||
+        (a.checkMs ?? Infinity) - (b.checkMs ?? Infinity))) || 0);
   }
 
   candidates(model, kind) {
@@ -176,13 +199,20 @@ export class Router {
     this.state.set(key, s);
   }
 
-  failure(key, error) {
+  recovered(target) {
+    const state = this.state.get(targetId(target));
+    if (state) Object.assign(state, { failures: 0, cooldownUntil: 0, last_error: null });
+  }
+
+  failure(key, error, kind) {
     const now = Date.now();
     const s = this.state.get(key) ?? { failures: 0 };
     s.failures += 1;
     s.last_error = String(error).slice(0, 300);
     s.cooldownUntil = now + this.config.cooldown_ms;
     this.state.set(key, s);
+    const target = this.targets.get(key);
+    if (target && kind && kind !== 'embeddings') this.coding.suspect(target, familyOf(kind), s.last_error);
   }
 
   snapshot(kind = 'chat') {

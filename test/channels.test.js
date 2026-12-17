@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { once } from 'node:events';
+import { listen as listenLocal } from './support/loopback.js';
 import { normalizeConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
 import { Router } from '../src/router.js';
@@ -17,13 +17,12 @@ function answer(question = '') {
 
 async function setup(t, overrides = {}) {
   const listen = async server => {
-    server.listen(0, '127.0.0.1');
-    await once(server, 'listening');
+    const origin = await listenLocal(server);
     t.after(() => {
       server.close();
       server.closeAllConnections();
     });
-    return 'http://127.0.0.1:' + server.address().port;
+    return origin;
   };
   const a = { models: ['alpha', 'alpha', 'alpha-mini', 'same'] };
   const b = { models: ['vendor/alpha', 'alpha-lite', 'same'] };
@@ -98,6 +97,7 @@ test('failed discovery preserves the previous catalog across reload, then applie
   a.down = true;
   const result = await (await request('/admin/discover', {})).json();
   assert.equal(result.providers.a.error, 'HTTP 503');
+  assert.equal(result.providers.a.tries, 3);
   assert.equal(router.has('alpha-mini'), true);
   assert.equal(new Router(config, store).has('alpha-mini'), true);
   a.down = false;
@@ -106,6 +106,20 @@ test('failed discovery preserves the previous catalog across reload, then applie
   assert.equal(router.has('alpha-mini'), false);
   assert.equal(router.has('new-id'), true);
   assert.equal(router.providers().a.error, null);
+});
+
+test('background probes respect their interval and coalesce with a pending manual catalog sync', async t => {
+  const { router, syncs, calls } = await setup(t, { probe_minutes: 3 });
+  assert.equal(router.sources.get('a').next, router.sources.get('a').lastAttempt + 180000);
+  await router.sync(true);
+  assert.equal(syncs.length, 2);
+  router.sources.get('a').next = Date.now() - 1;
+  await router.sync(true);
+  assert.equal(syncs.length, 3);
+  assert.equal(syncs.at(-1), 'a');
+  await Promise.all([router.sync(), router.sync()]);
+  assert.equal(syncs.length, 5);
+  assert.equal(calls.length, 0);
 });
 
 test('ordinary requests sample once and prefer the fastest available target per endpoint', async t => {

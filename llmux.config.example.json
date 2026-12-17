@@ -4,8 +4,13 @@
   "admin_key": "${LLMUX_ADMIN_KEY}",
   "db": "./data/llmux.db",
   "timeout_ms": 60000,
+  "first_byte_timeout_ms": 30000,
+  "stream_idle_ms": 120000,
   "cooldown_ms": 30000,
   "auto_discover": true,
+  "probe_minutes": 3,
+  "pricing": false,
+  "monitor_verified": false,
   "require_verified": true,
   "require_coding": true,
   "providers": {

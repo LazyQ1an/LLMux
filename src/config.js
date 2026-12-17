@@ -48,6 +48,8 @@ export function normalizeConfig(raw, baseDir = process.cwd()) {
     port: integer(raw.port ?? 8787, 'port', 0, 65535),
     admin_key: raw.admin_key ?? '',
     timeout_ms: integer(raw.timeout_ms ?? 60000, 'timeout_ms'),
+    first_byte_timeout_ms: integer(raw.first_byte_timeout_ms ?? 0, 'first_byte_timeout_ms', 0),
+    stream_idle_ms: integer(raw.stream_idle_ms ?? 0, 'stream_idle_ms', 0),
     cooldown_ms: integer(raw.cooldown_ms ?? 30000, 'cooldown_ms', 0),
     db: path.isAbsolute(dbRaw) ? dbRaw : path.resolve(baseDir, dbRaw),
     providers: Object.create(null),
@@ -56,13 +58,23 @@ export function normalizeConfig(raw, baseDir = process.cwd()) {
     auto_discover: raw.auto_discover ?? (Object.keys(raw.models ?? {}).length === 0),
     require_verified: raw.require_verified ?? false,
     require_coding: raw.require_coding ?? false,
+    monitor_verified: raw.monitor_verified ?? false,
+    pricing: raw.pricing ?? false,
+    exchange_key: process.env.LLMUX_EXCHANGE_KEY ?? '',
+    api_base: raw.api_base ?? '',
+    probe_minutes: integer(raw.probe_minutes ?? 0, 'probe_minutes', 0, 1440),
   };
-  for (const field of ['auto_discover', 'require_verified', 'require_coding']) {
+  for (const field of ['auto_discover', 'require_verified', 'require_coding', 'monitor_verified', 'pricing']) {
     if (typeof config[field] !== 'boolean') throw new Error(`${field} must be boolean`);
   }
   if (typeof config.host !== 'string' || !config.host.trim()) throw new Error('host must be a non-empty string');
   if (typeof config.admin_key !== 'string') throw new Error('admin_key must be a string');
   config.admin_key = config.admin_key.trim();
+  if (config.api_base) {
+    const address = URL.parse(config.api_base);
+    if (address?.protocol !== 'https:' || address.username || address.password || address.pathname !== '/v1' ||
+        address.search || address.hash) throw new Error('api_base must be an HTTPS URL ending in /v1');
+  }
 
   for (const [name, p] of Object.entries(object(raw.providers ?? {}, 'providers'))) {
     object(p, `provider "${name}"`);

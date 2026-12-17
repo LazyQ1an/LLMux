@@ -52,7 +52,7 @@
         </div>
         <h1>登录管理面板</h1>
         <p class="intro">使用管理密钥访问你的 LLMux 网关</p>
-        <form id="login-form">
+        <form id="login-form" novalidate>
           <label for="login-key">管理密钥</label>
           <div class="secret-input">
             <i data-icon="key"></i>
@@ -79,6 +79,7 @@
           <button data-days="30">近 30 天</button>
         </div>
         <button id="create" class="primary" hidden><i data-icon="plus"></i>创建密钥</button>
+        <button id="batch-start" class="primary" hidden></button>
         <button id="reload-config" hidden><i data-icon="reload"></i>重载配置</button>
         <button id="discover" class="primary" hidden><i data-icon="layers"></i>同步模型</button>
         <button id="refresh" class="square" aria-label="刷新数据" title="刷新数据"><i data-icon="refresh"></i></button>
@@ -91,6 +92,7 @@
         </div>
         <div id="setup" class="notice" hidden><span id="setup-text"></span><button class="link" data-tab="routes">查看模型路由<i data-icon="next"></i></button></div>
         <div class="metrics" id="stat-cards"></div>
+        <div id="cost-info" class="card cost-line" hidden></div>
         <section class="card">
           <div class="card-head">
             <h2>Token 用量</h2>
@@ -112,9 +114,22 @@
       </div>
       <div id="view-keys" class="view" hidden></div>
       <div id="view-routes" class="view" hidden>
-        <div id="upstreams"></div>
-        <div class="route-controls">
+        <div class="route-tabs" role="group" aria-label="路由管理">
+          <button data-route="models" aria-pressed="true">模型组</button>
+          <button data-route="providers" aria-pressed="false">上游网关</button>
+          <button data-route="checks" aria-pressed="false">巡检与恢复</button>
+        </div>
+        <div id="upstreams" hidden></div>
+        <div id="batch-status" class="card" hidden aria-live="polite"></div>
+        <div class="route-controls" id="route-controls">
+          <button id="route-back" hidden>← 返回列表</button>
           <input id="query" type="search" aria-label="查找模型或网关" placeholder="查找模型或网关">
+          <select id="route-filter" aria-label="筛选路由状态">
+            <option value="all">全部状态</option>
+            <option value="ready">可路由</option>
+            <option value="unverified">待验证</option>
+            <option value="issues">有异常</option>
+          </select>
           <select id="route-type" aria-label="查看不同接口的速度">
             <option value="chat">对话 · 总耗时</option>
             <option value="chat_stream">对话 · 流式首块</option>
@@ -124,6 +139,7 @@
           </select>
         </div>
         <div id="groups" class="view"></div>
+        <div class="muted" id="route-note"></div>
       </div>
     </section>
   </main>
@@ -133,12 +149,19 @@
   </footer>
 
   <dialog id="modal" class="card" aria-labelledby="modal-title">
-    <form id="key-form">
+    <form id="key-form" novalidate>
       <h2 id="modal-title"></h2>
       <p id="modal-desc"></p>
       <label id="name-field">密钥名称
         <input id="key-name" type="text" placeholder="例如 production" maxlength="100" autocomplete="off">
       </label>
+      <fieldset id="key-limits">
+        <legend>每日限额</legend>
+        <label>请求次数<input type="number" min="0" step="1" data-limit="requests" placeholder="不限"></label>
+        <label>Token 总数<input type="number" min="0" step="1" data-limit="tokens" placeholder="不限"></label>
+        <label>估算费用 · USD<input type="number" min="0" step="any" data-limit="usd" placeholder="不限"></label>
+        <small>按服务器当地时间午夜重置。留空或 0 表示不限。Token 和费用按已完成的请求判断，可能超出预算。设置费用上限后，缺少定价的模型会被拦截。</small>
+      </fieldset>
       <div id="key-reveal" hidden>
         <code id="modal-key"></code>
         <button type="button" id="modal-copy"><i data-icon="copy"></i>复制</button>
@@ -151,7 +174,7 @@
     </form>
   </dialog>
   <dialog id="provider-modal" class="card" aria-labelledby="provider-title">
-    <form id="provider-form">
+    <form id="provider-form" novalidate>
       <h2 id="provider-title"></h2>
       <p id="provider-url" class="muted"></p>
       <label>上游 API Key
@@ -166,6 +189,22 @@
       </div>
     </form>
   </dialog>
-  <div id="toast" role="status" hidden></div>
+  <dialog id="confirm-box" class="card" aria-labelledby="confirm-title" aria-describedby="confirm-desc">
+    <div class="mark"><i data-icon="activity"></i></div>
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-desc" class="muted"></p>
+    <section id="confirm-selection" hidden>
+      <div class="selection-head">
+        <label><input id="confirm-all" type="checkbox">全选</label>
+        <span id="confirm-total" aria-live="polite"></span>
+      </div>
+      <div id="confirm-list"></div>
+    </section>
+    <div class="actions">
+      <button type="button" id="confirm-cancel" autofocus>取消</button>
+      <button type="button" id="confirm-accept" class="primary">确认</button>
+    </div>
+  </dialog>
+  <div id="toast" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

@@ -12,6 +12,7 @@ const config = normalizeConfig({
   auto_discover: false,
   require_verified: true,
   require_coding: true,
+  monitor_verified: true,
   providers: {
     openai: { base_url: 'https://api.openai.com/v1', api_key: 'example' },
     east: { base_url: 'https://east.example.com/v1', api_key: 'example' },
@@ -24,6 +25,11 @@ const config = normalizeConfig({
   },
 });
 const app = createApp({ config, store });
+app.pricing.models = { updated_at: Date.now(), rates: {
+  'gpt-4o': { input: 2.5, output: 10, source: '演示' },
+  'gpt-4o-mini': { input: 0.15, output: 0.6, source: '演示' },
+} };
+app.pricing.fx = { cny: 7, updated_at: Date.now() };
 for (const [i, t] of [...app.router.targets.values()].entries()) {
   const key = t.provider + '/' + t.model;
   const sample = () => {
@@ -50,12 +56,21 @@ for (const [i, t] of [...app.router.targets.values()].entries()) {
 app.router.sync = async () => {
   for (const [provider, source] of app.router.sources) {
     const models = [...app.router.targets.values()].filter(t => t.provider === provider).map(t => t.model);
-    source.catalog = { models, ts: Date.now() };
+    source.catalog = { models, ts: Date.now(), ms: 70 + models.length * 35 };
   }
 };
-app.router.coding.run = async (target, family) => app.router.coding.save(target, family, {
-  status: 'passed', checked_at: Date.now(), attempted_at: Date.now(), reason: '模拟编程质检通过',
-});
+app.router.coding.run = async (target, family, scheduled, onRequest) => {
+  const key = family + ':' + target.provider + '/' + target.model;
+  app.router.coding.pending.add(key);
+  for (let turn = 0; turn < 2; turn++) {
+    onRequest?.();
+    await new Promise(resolve => setTimeout(resolve, 1600));
+  }
+  app.router.coding.pending.delete(key);
+  return app.router.coding.save(target, family, {
+    status: 'passed', checked_at: Date.now(), attempted_at: Date.now(), reason: '模拟编程质检通过', request_count: 2,
+  });
+};
 app.router.coding.sample = async () => {};
 await app.router.sync();
 app.router.check = async t => app.router.setQuality(t, {
@@ -63,6 +78,7 @@ app.router.check = async t => app.router.setQuality(t, {
 });
 const keys = ['生产环境', '客服助手', '开发测试'].map(name => store.createKey(name));
 store.updateKey(keys[2].id, { disabled: true });
+store.updateKey(keys[0].id, { limits: { requests: 500, tokens: 500000, usd: 5 } });
 const now = new Date();
 for (let d = 0; d < 30; d++) {
   const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - d);
@@ -79,7 +95,7 @@ for (let d = 0; d < 30; d++) {
     key.lastUsed = Math.max(key.lastUsed ?? 0, ts);
     store.record({
       ts, key_id: key.id, key_name: key.name, model,
-      ok, latency_ms: 210 + i * 31 % 620, prompt_tokens: input,
+      cost_usd: ok ? (input + 3 * output) / 1e6 : null, ok, latency_ms: 210 + i * 31 % 620, prompt_tokens: input,
       status: ok ? 200 : 503, provider: model === 'gpt-4o-mini' && i % 9 ? 'east' : 'openai',
       upstream_model: model, endpoint: embed ? '/v1/embeddings' : '/v1/chat/completions',
       stream: !embed && i % 3 === 0, attempts: model === 'gpt-4o-mini' && i % 9 === 0 ? 2 : 1,

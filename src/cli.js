@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import { loadConfig } from './config.js';
 import { Store } from './db.js';
 import { createApp, VERSION } from './server.js';
+import { createServer as createSecureServer } from 'node:https';
 
 function parseArgs(argv) {
   const args = { _: [] };
@@ -59,6 +60,16 @@ try {
     const config = loadConfig(configPath);
     const store = new Store(config.db);
     const app = createApp({ config, configPath, store });
+    let direct;
+    if (process.env.LLMUX_API_PORT) {
+      const port = Number(process.env.LLMUX_API_PORT);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid LLMUX_API_PORT');
+      const dir = process.env.CREDENTIALS_DIRECTORY;
+      const cert = fs.readFileSync(process.env.LLMUX_TLS_CERT || dir + '/api.crt');
+      const key = fs.readFileSync(process.env.LLMUX_TLS_KEY || dir + '/api.key');
+      direct = createSecureServer({ key, cert, minVersion: 'TLSv1.2' }, app.apiHandler);
+      direct.listen(port, '0.0.0.0');
+    }
     app.server.listen(config.port, config.host, () => {
       const addr = app.server.address();
       const host = typeof addr === 'object' && addr ? addr.address : config.host;
@@ -73,7 +84,7 @@ try {
       console.log(`  database:  ${config.db}`);
     });
     const shutdown = () => {
-      app.server.close(() => {
+      Promise.all([app.server, direct].filter(Boolean).map(s => new Promise(done => s.close(done)))).then(() => {
         store.close();
         process.exit(0);
       });

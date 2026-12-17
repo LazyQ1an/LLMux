@@ -1,12 +1,15 @@
 # Machine-local settings and credentials
 .env
 .env.*
+*.env
 !.env.example
 llmux.config*.json
 !llmux.config.example.json
 upstream-keys.json*
 *.key
 *.pem
+*.crt
+*.cer
 *.token
 *.pfx
 .cloudflare/

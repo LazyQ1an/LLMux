@@ -7,24 +7,20 @@ import path from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
 import { createApp } from '../src/server.js';
+import { listen } from './support/loopback.js';
 
-function startMock(handler) {
-  return new Promise((resolve) => {
-    const calls = [];
-    const server = http.createServer((req, res) => {
-      const chunks = [];
-      req.on('data', (c) => chunks.push(c));
-      req.on('end', () => {
-        const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
-        calls.push({ url: req.url, headers: req.headers, body });
-        handler(req, res, body);
-      });
-    });
-    server.listen(0, '127.0.0.1', () => {
-      const { port } = server.address();
-      resolve({ server, calls, url: `http://127.0.0.1:${port}` });
+async function startMock(handler) {
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+      calls.push({ url: req.url, headers: req.headers, body });
+      handler(req, res, body);
     });
   });
+  return { server, calls, url: await listen(server) };
 }
 
 const failingUpstream = (req, res) => {
@@ -86,8 +82,7 @@ test('LLMux end-to-end', async (t) => {
   const config = loadConfig(configPath);
   const store = new Store(config.db);
   const app = createApp({ config, configPath, store });
-  await new Promise((r) => app.server.listen(0, '127.0.0.1', r));
-  const base = `http://127.0.0.1:${app.server.address().port}`;
+  const base = await listen(app.server);
   const admin = { authorization: `Bearer ${app.adminKey.key}` };
 
   let apiKey;
@@ -203,7 +198,7 @@ test('LLMux end-to-end', async (t) => {
     const targetA = models.models[0].targets.find((x) => x.key === 'a/m1');
     const targetB = models.models[0].targets.find((x) => x.key === 'b/m2');
     assert.equal(targetA.ready, false);
-    assert.equal(targetA.last_error, 'upstream HTTP 500');
+    assert.equal(targetA.last_error, '上游服务异常 (HTTP 500)');
     assert.equal(targetB.ready, true);
   });
 
