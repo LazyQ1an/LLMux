@@ -1,0 +1,16 @@
+{
+  "name": "llmux",
+  "version": "0.2.0",
+  "description": "Lightweight AI API aggregator: OpenAI-compatible gateway with keys, routing/fallback and usage stats",
+  "type": "module",
+  "repository": { "type": "git", "url": "git+https://github.com/LazyQ1an/LLMux.git" },
+  "files": ["src/", "public/", "scripts/", "docs/", "llmux.config.example.json", "LICENSE", "README.md"],
+  "bin": { "llmux": "src/cli.js" },
+  "engines": { "node": "^22.13.0 || >=23.4.0" },
+  "scripts": {
+    "start": "node src/cli.js serve",
+    "dev": "node scripts/preview.js",
+    "test": "node --test"
+  },
+  "license": "MIT"
+}

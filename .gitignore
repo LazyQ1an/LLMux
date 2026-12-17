@@ -1,0 +1,30 @@
+# Machine-local settings and credentials
+.env
+.env.*
+!.env.example
+llmux.config*.json
+!llmux.config.example.json
+upstream-keys.json*
+*.key
+*.pem
+*.token
+*.pfx
+.cloudflare/
+.cloudflared/
+secrets/
+
+# Local state and packages
+data/
+node_modules/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.log
+*.tgz
+*.tar.gz
+*.zip
+coverage/
+.DS_Store
+Thumbs.db

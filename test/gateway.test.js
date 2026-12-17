@@ -1,0 +1,259 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import os from 'node:os';
+import http from 'node:http';
+import path from 'node:path';
+import { loadConfig, normalizeConfig } from '../src/config.js';
+import { Store } from '../src/db.js';
+import { createApp } from '../src/server.js';
+import { createUsageTap } from '../src/proxy.js';
+
+async function listen(server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  return 'http://127.0.0.1:' + server.address().port;
+}
+
+async function setup(t, handler = () => {}, overrides = {}) {
+  const calls = [];
+  const upstream = http.createServer(async (req, res) => {
+    let data = '';
+    for await (const chunk of req) data += chunk;
+    const body = JSON.parse(data);
+    calls.push({ path: req.url, body, headers: req.headers });
+    if (body.model === 'backup') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end('{"model":"backup","usage":{"total_tokens":9}}');
+    }
+    handler(req, res, body);
+  });
+  const base_url = await listen(upstream);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-test-'));
+  const configPath = path.join(dir, 'gateway.json');
+  const raw = {
+    admin_key: 'demo', timeout_ms: 2000,
+    providers: { api: { base_url, api_key: 'example' }, empty: { base_url } },
+    models: { fast: ['api/main', 'api/backup'], one: 'api/main', missing: 'empty/main' },
+    ...overrides,
+  };
+  const update = extra => fs.writeFileSync(configPath, JSON.stringify({ ...raw, ...extra }));
+  update();
+  const store = new Store(':memory:');
+  const app = createApp({ config: loadConfig(configPath), configPath, store });
+  const base = await listen(app.server);
+  t.after(() => {
+    for (const server of [app.server, upstream]) {
+      server.close();
+      server.closeAllConnections();
+    }
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const request = (url, { key = 'demo', method = 'GET', body } = {}) => fetch(base + url, {
+    method, headers: { authorization: 'Bearer ' + key }, body: JSON.stringify(body), signal: AbortSignal.timeout(4000),
+  });
+  const post = (body, url = '/v1/chat/completions') => request(url, { method: 'POST', body });
+  const summary = () => store.stats({ from: 0, to: Date.now() + 1 }).totals;
+  return { calls, app, request, post, store, update, summary };
+}
+
+test('retryable error with an unfinished body does not block fallback', async t => {
+  const { post, calls, summary } = await setup(t, (_, res) => {
+    res.writeHead(429);
+    res.write('busy');
+  }, { timeout_ms: 10000 });
+  const result = await post({ model: 'fast' });
+  assert.equal(result.headers.get('x-llmux-attempts'), '2');
+  assert.equal((await result.json()).model, 'backup');
+  assert.deepEqual(calls.map(c => c.body.model), ['main', 'backup']);
+  assert.equal(summary().requests, 1);
+});
+
+test('timeout covers truncated JSON and time to first SSE bytes', async t => {
+  const { post } = await setup(t, (_, res, body) => {
+    res.writeHead(200, { 'content-type': body.stream ? 'text/event-stream' : 'application/json' });
+    if (body.stream) res.flushHeaders();
+    else res.write('{');
+  }, { models: { fast: [{ provider: 'api', model: 'main', timeout_ms: 100 }, 'api/backup'] }, cooldown_ms: 0 });
+  for (const stream of [false, true]) {
+    const res = await post({ model: 'fast', stream });
+    assert.equal(res.headers.get('x-llmux-attempts'), '2');
+    assert.equal((await res.json()).model, 'backup');
+  }
+});
+
+test('a non-retryable status passes through without affecting route health', async t => {
+  const { post, calls, app, summary } = await setup(t, (_, res) => {
+    res.writeHead(422, { 'content-type': 'application/json' });
+    res.end('{"error":{"message":"invalid input"}}');
+  });
+  const res = await post({ model: 'fast' });
+  assert.equal(res.status, 422);
+  assert.equal((await res.json()).error.message, 'invalid input');
+  assert.equal(calls.length, 1);
+  assert.equal(app.router.snapshot()[0].targets[0].failures, 0);
+  assert.equal(summary().errors, 1);
+});
+
+test('missing credentials are skipped and cannot obscure the last upstream failure', async t => {
+  const { post, calls } = await setup(t, (_, res) => {
+    res.writeHead(503);
+    res.end('maintenance');
+  }, { models: { fast: ['api/main', 'empty/backup'], missing: 'empty/main' } });
+  const result = await post({ model: 'fast' });
+  assert.equal(result.status, 503);
+  assert.equal(result.headers.get('x-llmux-attempts'), '1');
+  assert.equal(await result.text(), 'maintenance');
+  const missing = await post({ model: 'missing' });
+  assert.equal(missing.status, 503);
+  assert.equal(missing.headers.get('x-llmux-attempts'), '0');
+  assert.equal((await missing.json()).error.type, 'configuration_error');
+  assert.equal(calls.length, 1);
+});
+
+test('Responses API preserves input and collects both JSON and streamed usage', async t => {
+  const { post, calls, summary } = await setup(t, (_, res, body) => {
+    const response = { status: 'completed', usage: { input_tokens: 12, output_tokens: 5 } };
+    if (!body.stream) return res.end(JSON.stringify(response));
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('event: response.completed\r\ndata: ');
+    res.end(JSON.stringify({ type: 'response.completed', response }) + '\r\n\r\n');
+  });
+  for (const stream of [true, false]) {
+    const res = await post({ model: 'one', input: '你好', stream }, '/v1/responses');
+    assert.match(await res.text(), /completed/);
+    assert.equal(calls.at(-1).path, '/responses');
+    assert.deepEqual(calls.at(-1).body, { model: 'main', input: '你好', stream });
+  }
+  assert.equal(summary().successes, 2);
+  assert.equal(summary().total_tokens, 34);
+});
+
+test('a partial stream is a single failure and is never replayed', async t => {
+  const { post, calls, app, summary } = await setup(t, (_, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('data: {"choices":[{"delta":{"content":"first"}}]}\n\n');
+  });
+  const result = await post({ model: 'fast', stream: true, stream_options: { include_usage: false } });
+  assert.match(await result.text(), /first/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.stream_options.include_usage, false);
+  assert.equal(app.router.snapshot()[0].targets[0].ready, false);
+  assert.equal(summary().errors, 1);
+});
+
+test('cancelling a streamed request records 499 without cooling the target', async t => {
+  const { post, calls, app, store } = await setup(t, (_, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"choices":[]}\n\n');
+  });
+  const result = await post({ model: 'fast', stream: true });
+  const reader = result.body.getReader();
+  await reader.read();
+  await reader.cancel();
+  const records = store.db.prepare('SELECT status, ok FROM requests');
+  for (let i = 0; i < 100 && !records.get(); i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(records.get()?.status, 499);
+  assert.equal(records.get()?.ok, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(app.router.snapshot()[0].targets[0].ready, true);
+});
+
+test('invalid key edits are rejected, valid name and status changes are applied together', async t => {
+  const { post, request, store } = await setup(t);
+  assert.equal((await post({ name: ' ' }, '/admin/keys')).status, 400);
+  assert.equal(store.listKeys().length, 0);
+  const key = await (await post({ name: 'first' }, '/admin/keys')).json();
+  const patch = body => request('/admin/keys/' + key.id, { method: 'PATCH', body });
+  for (const invalid of [{}, { name: 'x'.repeat(101) }, { name: 'second', disabled: 'true' }]) {
+    assert.equal((await patch(invalid)).status, 400);
+  }
+  assert.equal(store.getKey(key.id).name, 'first');
+  const changed = await (await patch({ name: 'second', disabled: true })).json();
+  assert.equal(changed.name, 'second');
+  assert.equal(changed.disabled, true);
+  assert.equal(changed.key, undefined);
+  assert.equal(store.authenticate(key.key), null);
+});
+
+test('SSE scanner handles split UTF-8 and failure events', () => {
+  const tap = createUsageTap();
+  const event = 'data: {"type":"response.failed","response":{"message":"中断","usage":{"input_tokens":9}}}\r\n\r\ndata: [DONE]';
+  for (const byte of Buffer.from(event)) tap.push(Uint8Array.of(byte));
+  const result = tap.finish();
+  assert.equal(result.usage.total_tokens, 9);
+  assert.equal(result.ok, false);
+});
+
+test('hot reload rejects invalid changes atomically and rotates the admin key', async t => {
+  const { update, request } = await setup(t);
+  const reload = () => request('/admin/reload', { method: 'POST' });
+  update({ port: -1, admin_key: 'new' });
+  assert.equal((await reload()).status, 400);
+  update({ port: 9999 });
+  assert.equal((await reload()).status, 400);
+  update({ admin_key: 'new' });
+  assert.equal((await reload()).status, 200);
+  assert.equal((await request('/admin/models')).status, 401);
+  const res = await request('/admin/models', { key: 'new' });
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get('cache-control'), 'no-store');
+});
+
+test('renaming keys preserves totals, weighted latency and distinct identities', t => {
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const key = store.createKey('dev');
+  const log = (id, name, model, ms, ts) => store.record({ key_id: id, key_name: name, model, latency_ms: ms, ts });
+  log(key.id, key.name, 'fast', 10, 10);
+  store.updateKey(key.id, { name: 'prod' });
+  log(key.id, 'prod', 'fast', 11, 20);
+  log(store.createKey('prod').id, 'prod', 'smart', 99, 30);
+  const stats = () => store.stats({ from: 0, to: 31 });
+  assert.equal(stats().totals.avg_latency_ms, 40);
+  assert.equal(stats().by_key.length, 2);
+  assert.equal(stats().by_key[0].requests, 2);
+  store.updateKey(key.id, { name: 'new' });
+  assert.equal(stats().by_key[0].key_name, 'new');
+  store.deleteKey(key.id);
+  assert.equal(stats().by_key[0].key_name, 'prod');
+});
+
+test('calendar range and hourly bins agree at local midnight', async t => {
+  const { store, request } = await setup(t);
+  const midnight = new Date().setHours(0, 0, 0, 0);
+  for (const ts of [midnight - 1, midnight]) store.record({ model: 'fast', ts });
+  const data = await (await request('/admin/stats?calendar=1&days=1')).json();
+  assert.equal(Date.parse(data.range.from), midnight);
+  assert.equal(data.totals.requests, 1);
+  assert.equal(data.by_day[0].day, data.range.dates[0]);
+  assert.equal(data.by_hour[0].hour, '00');
+  assert.equal((await request('/admin/stats?from=4&to=2')).status, 400);
+  assert.equal((await request('/admin/stats?days=1.5')).status, 400);
+});
+
+test('numeric environment strings are normalized and malformed configuration is rejected', () => {
+  assert.equal(normalizeConfig({ timeout_ms: '500' }).timeout_ms, 500);
+  assert.throws(() => normalizeConfig({ timeout_ms: 0 }), /timeout_ms/);
+  assert.throws(() => normalizeConfig({ providers: { a: { base_url: 'invalid' } } }), /base_url/);
+  assert.throws(() => normalizeConfig({ models: { fast: 'constructor/model' } }), /unknown provider/);
+});
+
+test('malformed HTTP 200 responses are retried and cannot earn a fast latency sample', async t => {
+  const { app, post, calls } = await setup(t, (_, res, body) => {
+    if (body.stream) return res.writeHead(200, { 'content-type': 'text/html' }).end('<html>Sign in</html>');
+    res.end(body.broken ? '{"model"' : '{"error":{"message":"unavailable"}}');
+  }, { cooldown_ms: 0 });
+  for (const options of [{}, { stream: true }, { broken: true }]) {
+    const result = await post({ model: 'fast', ...options });
+    assert.equal(result.headers.get('x-llmux-attempts'), '2');
+    assert.equal((await result.json()).model, 'backup');
+  }
+  assert.equal(calls.length, 6);
+  const main = app.router.snapshot()[0].targets[0];
+  assert.equal(main.failures, 3);
+  assert.equal(main.latency_ms, null);
+  assert.equal(main.quality.status, 'unknown');
+});

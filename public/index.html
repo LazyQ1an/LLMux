@@ -1,0 +1,171 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>LLMux 管理面板</title>
+  <link rel="icon" href="/ui/logo.svg">
+  <link rel="stylesheet" href="/ui/style.css">
+  <script type="module" src="/ui/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="shell topbar">
+      <div class="brand"><img src="/ui/logo.svg" alt="">LLMux<span id="ver"></span></div>
+      <nav id="tabs" aria-label="管理面板" hidden>
+        <button data-tab="stats"><i data-icon="chart"></i>用量概览</button>
+        <button data-tab="keys"><i data-icon="key"></i>API 密钥</button>
+        <button data-tab="routes"><i data-icon="route"></i>模型路由</button>
+      </nav>
+      <div class="tools">
+        <span id="health" role="status">连接中</span>
+        <button id="theme" class="icon-btn" aria-label="切换主题"></button>
+        <button id="logout" class="icon-btn" aria-label="退出登录" title="退出登录" hidden><i data-icon="logout"></i></button>
+      </div>
+    </div>
+  </header>
+  <main class="shell">
+    <section id="login" hidden>
+      <svg id="waves" viewBox="0 0 1500 760" preserveAspectRatio="none" aria-hidden="true">
+        <defs>
+          <linearGradient id="ribbon" x2="100%" y2="0%">
+            <stop stop-color="#a1a1aa"/>
+            <stop offset=".32" stop-color="#52525b"/>
+            <stop offset=".65" stop-color="#71717a"/>
+            <stop offset="1" stop-color="#a1a1aa"/>
+          </linearGradient>
+        </defs>
+      </svg>
+      <div class="login-card card">
+        <div class="art" aria-hidden="true">
+          <svg viewBox="0 0 340 96" fill="none">
+            <g id="traces" stroke="currentColor">
+              <path d="M0 48H149M10 22h62q5 0 9 4l8 8q4 4 9 4h47M27 74h45q5 0 9-4l8-8q4-4 9-4h47M70 4h17q5 0 9 4l14 15q4 4 9 4h25M70 92h17q5 0 9-4l14-15q4-4 9-4h25"/>
+              <g fill="var(--surface)" stroke="var(--accent)" stroke-width="1.4">
+                <circle cx="40" cy="48" r="3"/><circle cx="70" cy="22" r="2.5"/>
+                <circle cx="107" cy="58" r="3"/><circle cx="94" cy="85" r="2"/>
+              </g>
+            </g>
+            <use href="#traces" transform="rotate(180 170 48)"/>
+          </svg>
+          <div class="tile"><img src="/ui/logo.svg" alt=""></div>
+        </div>
+        <h1>登录管理面板</h1>
+        <p class="intro">使用管理密钥访问你的 LLMux 网关</p>
+        <form id="login-form">
+          <label for="login-key">管理密钥</label>
+          <div class="secret-input">
+            <i data-icon="key"></i>
+            <input id="login-key" type="password" placeholder="请输入管理密钥" autocomplete="off" spellcheck="false" required>
+            <button type="button" id="reveal" class="icon-btn" aria-label="显示密钥"><i data-icon="eye"></i></button>
+          </div>
+          <div class="login-options">
+            <label><input type="checkbox" id="remember">记住登录状态</label>
+            <button type="button" class="link" id="help" aria-controls="key-help" aria-expanded="false"><i data-icon="help"></i>密钥在哪里？</button>
+          </div>
+          <p id="key-help" hidden>首次启动后，打开服务器上的 <code>data/admin.key</code>。若配置了 <code>admin_key</code>，请使用配置的值。仅在私人设备上勾选记住登录状态。</p>
+          <p id="login-error" class="error" role="alert"></p>
+          <button type="submit" class="primary wide">登录<i data-icon="arrow"></i></button>
+        </form>
+      </div>
+    </section>
+
+    <section id="app" hidden>
+      <div class="view-head">
+        <h1 id="heading"></h1>
+        <div id="range-seg" aria-label="统计时段" role="group">
+          <button data-days="1">今天</button>
+          <button data-days="7" aria-pressed="true">近 7 天</button>
+          <button data-days="30">近 30 天</button>
+        </div>
+        <button id="create" class="primary" hidden><i data-icon="plus"></i>创建密钥</button>
+        <button id="reload-config" hidden><i data-icon="reload"></i>重载配置</button>
+        <button id="discover" class="primary" hidden><i data-icon="layers"></i>同步模型</button>
+        <button id="refresh" class="square" aria-label="刷新数据" title="刷新数据"><i data-icon="refresh"></i></button>
+      </div>
+      <p id="load-error" role="alert" class="error"></p>
+      <div id="view-stats" class="view">
+        <div id="key-filter" hidden>
+          <i data-icon="key"></i><strong id="filter-name"></strong><code id="filter-prefix"></code>
+          <button class="link" id="clear-filter">查看全部密钥</button>
+        </div>
+        <div id="setup" class="notice" hidden><span id="setup-text"></span><button class="link" data-tab="routes">查看模型路由<i data-icon="next"></i></button></div>
+        <div class="metrics" id="stat-cards"></div>
+        <section class="card">
+          <div class="card-head">
+            <h2>Token 用量</h2>
+            <div class="legend"><span>输入</span><span>输出</span></div>
+          </div>
+          <div id="chart" class="chart"></div>
+        </section>
+        <div class="breakdown">
+          <section class="card">
+            <div class="card-head"><h2>模型用量</h2><button data-tab="routes" class="link">模型路由<i data-icon="next"></i></button></div>
+            <div id="by-model"></div>
+          </section>
+          <section class="card">
+            <div class="card-head"><h2 id="usage-heading">密钥用量</h2><button data-tab="keys" class="link">管理密钥<i data-icon="next"></i></button></div>
+            <div id="by-key"></div>
+          </section>
+        </div>
+        <div id="requests" hidden></div>
+      </div>
+      <div id="view-keys" class="view" hidden></div>
+      <div id="view-routes" class="view" hidden>
+        <div id="upstreams"></div>
+        <div class="route-controls">
+          <input id="query" type="search" aria-label="查找模型或网关" placeholder="查找模型或网关">
+          <select id="route-type" aria-label="查看不同接口的速度">
+            <option value="chat">对话 · 总耗时</option>
+            <option value="chat_stream">对话 · 流式首块</option>
+            <option value="responses">Responses · 总耗时</option>
+            <option value="responses_stream">Responses · 流式首块</option>
+            <option value="embeddings">向量 · 总耗时</option>
+          </select>
+        </div>
+        <div id="groups" class="view"></div>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <button id="endpoint" title="复制 API 地址"><i data-icon="terminal"></i><span id="base-url"></span><i data-icon="copy"></i></button>
+  </footer>
+
+  <dialog id="modal" class="card" aria-labelledby="modal-title">
+    <form id="key-form">
+      <h2 id="modal-title"></h2>
+      <p id="modal-desc"></p>
+      <label id="name-field">密钥名称
+        <input id="key-name" type="text" placeholder="例如 production" maxlength="100" autocomplete="off">
+      </label>
+      <div id="key-reveal" hidden>
+        <code id="modal-key"></code>
+        <button type="button" id="modal-copy"><i data-icon="copy"></i>复制</button>
+      </div>
+      <p id="modal-error" class="error" role="alert"></p>
+      <div class="actions">
+        <button type="button" id="modal-close">取消</button>
+        <button type="submit" class="primary" id="submit-key"></button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="provider-modal" class="card" aria-labelledby="provider-title">
+    <form id="provider-form">
+      <h2 id="provider-title"></h2>
+      <p id="provider-url" class="muted"></p>
+      <label>上游 API Key
+        <input id="provider-secret" type="password" autocomplete="new-password" spellcheck="false" maxlength="4096" required placeholder="粘贴上游密钥">
+      </label>
+      <p class="muted">密钥仅保存在服务器，保存后不会回显。</p>
+      <p id="provider-error" role="alert" class="error"></p>
+      <div class="actions">
+        <button id="provider-remove" type="button" class="danger">清除</button>
+        <button id="provider-close" type="button">取消</button>
+        <button class="primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <div id="toast" role="status" hidden></div>
+</body>
+</html>

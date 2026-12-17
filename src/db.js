@@ -1,0 +1,222 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
+
+export function hashToken(token) {
+  return crypto.createHash('sha256').update(token).digest('hex');
+}
+
+export class Store {
+  constructor(file) {
+    this.file = file === ':memory:' ? file : path.resolve(file);
+    fs.mkdirSync(path.dirname(this.file), { recursive: true });
+    this.db = new DatabaseSync(this.file);
+    this.db.exec(`
+      PRAGMA busy_timeout = 2000;
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      CREATE TABLE IF NOT EXISTS keys (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        hash TEXT NOT NULL UNIQUE,
+        prefix TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_used_at INTEGER,
+        disabled INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS requests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts INTEGER NOT NULL,
+        key_id TEXT,
+        key_name TEXT,
+        model TEXT NOT NULL,
+        provider TEXT,
+        upstream_model TEXT,
+        endpoint TEXT,
+        status INTEGER,
+        ok INTEGER NOT NULL DEFAULT 0,
+        stream INTEGER NOT NULL DEFAULT 0,
+        prompt_tokens INTEGER NOT NULL DEFAULT 0,
+        completion_tokens INTEGER NOT NULL DEFAULT 0,
+        total_tokens INTEGER NOT NULL DEFAULT 0,
+        latency_ms INTEGER NOT NULL DEFAULT 0,
+        error TEXT
+      );
+      CREATE INDEX IF NOT EXISTS idx_requests_ts ON requests(ts);
+      CREATE INDEX IF NOT EXISTS idx_requests_key_ts ON requests(key_id, ts);
+      CREATE TABLE IF NOT EXISTS meta (
+        k TEXT PRIMARY KEY,
+        v TEXT
+      );
+      CREATE TABLE IF NOT EXISTS response_routes (
+        id TEXT PRIMARY KEY,
+        target TEXT NOT NULL,
+        expires INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_route_expiry ON response_routes(expires);
+    `);
+    if (!this.db.prepare('PRAGMA table_info(requests)').all().some(c => c.name === 'attempts')) {
+      this.db.exec('ALTER TABLE requests ADD COLUMN attempts INTEGER');
+    }
+    this.findKey = this.db.prepare('SELECT id, name, last_used_at FROM keys WHERE hash = ? AND disabled = 0');
+    this.touchKey = this.db.prepare('UPDATE keys SET last_used_at = ? WHERE id = ?');
+    this.insertRequest = this.db.prepare(
+      `INSERT INTO requests
+        (ts, key_id, key_name, model, provider, upstream_model, endpoint, status, ok, stream,
+         prompt_tokens, completion_tokens, total_tokens, latency_ms, error, attempts)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  // ---- API keys ----
+
+  createKey(name) {
+    const token = 'llmux-' + crypto.randomBytes(24).toString('base64url');
+    const id = crypto.randomBytes(6).toString('hex');
+    const now = Date.now();
+    const prefix = token.slice(0, 12);
+    this.db
+      .prepare('INSERT INTO keys (id, name, hash, prefix, created_at) VALUES (?, ?, ?, ?, ?)')
+      .run(id, name, hashToken(token), prefix, now);
+    return { id, name, key: token, prefix, created_at: now, disabled: false };
+  }
+
+  listKeys() {
+    return this.db
+      .prepare('SELECT id, name, prefix, created_at, last_used_at, disabled FROM keys ORDER BY created_at DESC')
+      .all()
+      .map((r) => ({ ...r, disabled: Boolean(r.disabled) }));
+  }
+
+  getKey(id) {
+    const r = this.db
+      .prepare('SELECT id, name, prefix, created_at, last_used_at, disabled FROM keys WHERE id = ?')
+      .get(id);
+    return r ? { ...r, disabled: Boolean(r.disabled) } : null;
+  }
+
+  updateKey(id, patch) {
+    const name = typeof patch.name === 'string' ? patch.name.trim() || null : null;
+    const disabled = typeof patch.disabled === 'boolean' ? Number(patch.disabled) : null;
+    this.db.prepare('UPDATE keys SET name = COALESCE(?, name), disabled = COALESCE(?, disabled) WHERE id = ?')
+      .run(name, disabled, id);
+    return this.getKey(id);
+  }
+
+  deleteKey(id) {
+    return this.db.prepare('DELETE FROM keys WHERE id = ?').run(id).changes > 0;
+  }
+
+  /** Returns {id, name} for an active key, else null. */
+  authenticate(token) {
+    if (!token) return null;
+    const r = this.findKey.get(hashToken(token));
+    if (!r) return null;
+    const now = Date.now();
+    if (!r.last_used_at || now - r.last_used_at >= 1000) this.touchKey.run(now, r.id);
+    return { id: r.id, name: r.name };
+  }
+
+  // ---- Usage ----
+
+  record(r) {
+    this.insertRequest.run(
+      r.ts ?? Date.now(),
+      r.key_id ?? null,
+      r.key_name ?? null,
+      r.model,
+      r.provider ?? null,
+      r.upstream_model ?? null,
+      r.endpoint ?? null,
+      r.status ?? null,
+      r.ok ? 1 : 0,
+      r.stream ? 1 : 0,
+      r.prompt_tokens ?? 0,
+      r.completion_tokens ?? 0,
+      r.total_tokens ?? 0,
+      r.latency_ms ?? 0,
+      r.error ?? null,
+      r.attempts ?? null,
+    );
+  }
+
+  stats({ from, to, hourly = false, keyId, page = 1 }) {
+    const metrics = `COUNT(*) AS requests, SUM(ok) AS successes,
+                     SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens,
+                     SUM(total_tokens) AS total_tokens`;
+    const range = 'FROM requests WHERE ts >= ? AND ts < ?' + (keyId ? ' AND key_id = ?' : '');
+    const params = keyId ? [from, to, keyId] : [from, to];
+    const grouped = (fields, group, order) => this.db.prepare(
+      `SELECT ${fields}, ${metrics} ${range} GROUP BY ${group} ORDER BY ${order}`,
+    ).all(...params);
+
+    // Use sums, not rounded model averages, to avoid another scan over the request log.
+    const totals = { requests: 0, successes: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+    let latency = 0;
+    const by_model = grouped('model, SUM(latency_ms) AS latency', 'model', 'requests DESC, model')
+      .map(({ latency: ms, ...row }) => {
+        for (const field of Object.keys(totals)) totals[field] += row[field];
+        latency += ms;
+        return { ...row, avg_latency_ms: Math.trunc(ms / row.requests) };
+      });
+    totals.errors = totals.requests - totals.successes;
+    totals.avg_latency_ms = totals.requests ? Math.trunc(latency / totals.requests) : 0;
+
+    // SQLite selects the name from the row with MAX(ts) for a deleted key.
+    const by_key = this.db.prepare(`
+      SELECT r.key_id, COALESCE(k.name, r.key_name, 'unknown') AS key_name, k.prefix,
+             r.requests, r.successes, r.prompt_tokens, r.completion_tokens, r.total_tokens
+      FROM (SELECT key_id, key_name, MAX(ts), ${metrics} ${range} GROUP BY key_id) r
+      LEFT JOIN keys k ON k.id = r.key_id ORDER BY r.requests DESC, r.key_id
+    `).all(...params);
+    const by_day = grouped("strftime('%Y-%m-%d', ts / 1000, 'unixepoch', 'localtime') AS day", 'day', 'day');
+    const result = { totals, by_model, by_key, by_day };
+    if (keyId) {
+      result.by_provider = grouped('provider, upstream_model', 'provider, upstream_model', 'requests DESC');
+      const size = 20;
+      const rows = this.db.prepare(`
+        SELECT ts, model, provider, upstream_model, endpoint, status, ok, stream, latency_ms,
+               prompt_tokens, completion_tokens, total_tokens, attempts, error
+        ${range} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?
+      `).all(...params, size, (page - 1) * size);
+      result.recent = { page, pages: Math.max(1, Math.ceil(totals.requests / size)), rows };
+    }
+    if (hourly) {
+      result.by_hour = grouped("strftime('%H', ts / 1000, 'unixepoch', 'localtime') AS hour", 'hour', 'hour');
+    }
+    return result;
+  }
+
+  // ---- Meta ----
+
+  rememberResponse(keyId, model, responseId, target) {
+    if (typeof responseId !== 'string' || !responseId) return;
+    const now = Date.now();
+    if (!this.nextPrune || now >= this.nextPrune) {
+      this.db.prepare('DELETE FROM response_routes WHERE expires <= ?').run(now);
+      this.nextPrune = now + 3600000;
+    }
+    const id = hashToken(JSON.stringify([keyId, model, responseId]));
+    this.db.prepare('INSERT OR REPLACE INTO response_routes VALUES (?, ?, ?)')
+      .run(id, target, now + 30 * 86400000);
+  }
+
+  responseTarget(keyId, model, responseId) {
+    const id = hashToken(JSON.stringify([keyId, model, responseId]));
+    return this.db.prepare('SELECT target FROM response_routes WHERE id = ? AND expires > ?')
+      .get(id, Date.now())?.target;
+  }
+
+  getMeta(k) {
+    return this.db.prepare('SELECT v FROM meta WHERE k = ?').get(k)?.v ?? null;
+  }
+
+  setMeta(k, v) {
+    this.db.prepare('INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(k, v);
+  }
+}

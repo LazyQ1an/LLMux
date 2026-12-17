@@ -1,0 +1,208 @@
+import { hashToken } from './db.js';
+import { listModels, checkQuality } from './channels.js';
+import { CodingChecks, familyOf } from './coding.js';
+
+const SAMPLE_TTL = 10 * 60_000;
+const targetId = t => t.provider + '/' + t.model;
+
+export class Router {
+  constructor(config, store, previous) {
+    this.config = config;
+    this.store = store;
+    this.state = new Map();
+    this.pending = previous?.pending ?? new Set();
+    this.sources = new Map();
+    for (const [name, p] of Object.entries(config.providers)) {
+      const id = hashToken(JSON.stringify([name, p.base_url, p.api_key, p.headers]));
+      const catalog = p.discover && p.api_key ? JSON.parse(store?.getMeta('catalog:' + id) ?? 'null') : null;
+      // Keep quarantines and operator decisions across credential rotation.
+      // A pass, unlike a block, only applies to the tested credentials.
+      const qualityId = hashToken(JSON.stringify([name, p.base_url]));
+      const prior = previous?.sources.get(name);
+      const controls = prior?.qualityId === qualityId ? prior.controls
+        : new Map(JSON.parse(store?.getMeta('quality:' + qualityId) ?? '[]'));
+      this.sources.set(name, { id, qualityId, catalog, controls });
+    }
+    this.coding = new CodingChecks(this);
+    this.rebuild();
+  }
+
+  rebuild() {
+    this.groups = new Map(Object.entries(this.config.models));
+    for (const [provider, { catalog }] of this.sources) {
+      const { aliases } = this.config.providers[provider];
+      for (const model of catalog?.models ?? []) {
+        const group = Object.hasOwn(aliases, model) ? aliases[model] : model;
+        if (Object.hasOwn(this.config.models, group)) continue;
+        if (!this.groups.has(group)) this.groups.set(group, []);
+        this.groups.get(group).push({ provider, model });
+      }
+    }
+    this.targets = new Map();
+    for (const group of this.groups.values()) {
+      for (const t of group) this.targets.set(targetId(t), t);
+    }
+    for (const key of this.state.keys()) if (!this.targets.has(key)) this.state.delete(key);
+  }
+
+  has(model) { return this.groups.has(model); }
+  binding(t) { return hashToken(JSON.stringify([this.sources.get(t.provider).id, t.model])); }
+  modelIds() { return [...this.groups.keys()]; }
+
+  providers() {
+    return Object.fromEntries(Object.entries(this.config.providers).map(([name, p]) => {
+      const { catalog, error } = this.sources.get(name);
+      return [name, {
+        base_url: p.base_url, has_api_key: Boolean(p.api_key), key_managed: Boolean(p.key_managed), discover: p.discover,
+        count: catalog?.models.length ?? null, synced_at: catalog?.ts ?? null, error: error ?? null,
+      }];
+    }));
+  }
+
+  async sync() {
+    if (this.syncing) return this.syncing;
+    const jobs = [...this.sources].filter(([name]) => {
+      const p = this.config.providers[name];
+      return p.discover && p.api_key;
+    });
+    const worker = async () => {
+      while (jobs.length) {
+        const [name, source] = jobs.shift();
+        try {
+          const models = await listModels(this.config.providers[name]);
+          const catalog = { models, ts: Date.now() };
+          this.store?.setMeta('catalog:' + source.id, JSON.stringify(catalog));
+          source.catalog = catalog;
+          source.error = null;
+        } catch (err) {
+          source.error = /^HTTP \d+$/.test(err.message) ? err.message : '同步失败';
+        }
+      }
+    };
+    this.syncing = Promise.all(Array.from({ length: Math.min(4, jobs.length) }, worker))
+      .then(() => this.rebuild()).finally(() => { this.syncing = null; });
+    return this.syncing;
+  }
+
+  quality(t) {
+    const source = this.sources.get(t.provider);
+    const entry = source.controls.get(t.model);
+    if (!entry) return { status: 'unknown' };
+    if (entry.value.status === 'passed' && entry.id !== source.id) {
+      return { status: 'unknown', disabled: entry.value.disabled };
+    }
+    return entry.value;
+  }
+
+  setQuality(t, patch) {
+    const source = this.sources.get(t.provider);
+    const current = this.quality(t);
+    const next = patch.status ? { disabled: current.disabled, ...patch } : { ...current, ...patch };
+    source.controls.set(t.model, { id: source.id, value: next });
+    this.store?.setMeta('quality:' + source.qualityId, JSON.stringify([...source.controls]));
+    return next;
+  }
+
+  blockMismatch(t) {
+    this.setQuality(t, { status: 'blocked', reason: '返回模型与请求不符', checked_at: Date.now(), score: null });
+  }
+
+  async check(t) {
+    const key = targetId(t);
+    if (this.pending.has(key)) throw new Error('此渠道正在质检');
+    const providerConfig = this.config.providers[t.provider];
+    if (!providerConfig.api_key) throw new Error('未配置上游密钥');
+    this.pending.add(key);
+    const previous = this.quality(t);
+    try {
+      const result = await checkQuality({ ...t, providerConfig }, t.timeout_ms ?? providerConfig.timeout_ms ?? this.config.timeout_ms);
+      if (this.retired) throw new Error('配置已重载');
+      if (this.quality(t) !== previous && this.quality(t).status === 'blocked') return this.quality(t);
+      if (result.status === 'passed') this.success(key, 'chat', result.latency_ms);
+      return this.setQuality(t, result);
+    } finally {
+      this.pending.delete(key);
+    }
+  }
+
+  strategy(model) { return this.config.strategies[model] ?? 'fastest'; }
+
+  eligible(t, kind) {
+    const quality = this.quality(t);
+    if (!this.config.providers[t.provider].api_key || quality.disabled || quality.status === 'blocked') return false;
+    if (kind === 'embeddings') return true;
+    const result = this.coding.get(t, familyOf(kind));
+    if (result?.status === 'blocked') return false;
+    if (this.config.require_coding) return result?.status === 'passed';
+    return !this.config.require_verified || quality.status === 'passed' || result?.status === 'passed';
+  }
+
+  ranked(model, kind = 'chat') {
+    const now = Date.now();
+    const fastest = this.strategy(model) === 'fastest';
+    const ranked = this.groups.get(model).map((t, order) => {
+      const key = targetId(t);
+      const s = this.state.get(key);
+      const quality = this.quality(t);
+      const providerConfig = this.config.providers[t.provider];
+      const sample = s?.samples?.[kind];
+      const fresh = sample && now - sample.at < SAMPLE_TTL;
+      const eligible = this.eligible(t, kind);
+      const ready = !s?.cooldownUntil || s.cooldownUntil <= now;
+      return { ...t, key, order, providerConfig, quality, eligible, ready, latency_ms: fresh ? Math.round(sample.ms) : null };
+    });
+    // Try one unsampled target at a time using ordinary traffic. Never race a
+    // user's prompt across providers. A failed quality check is a hard veto.
+    return ranked.sort((a, b) =>
+      Number(b.eligible) - Number(a.eligible) || Number(b.ready) - Number(a.ready) ||
+      (fastest && (Number(b.quality.status === 'passed') - Number(a.quality.status === 'passed') ||
+        (a.latency_ms ?? -1) - (b.latency_ms ?? -1))) || 0);
+  }
+
+  candidates(model, kind) {
+    return this.ranked(model, kind).filter(t => t.eligible);
+  }
+
+  success(key, kind, latency) {
+    const now = Date.now();
+    const s = this.state.get(key) ?? {};
+    if (kind && Number.isFinite(latency)) {
+      s.samples ??= {};
+      const old = s.samples[kind];
+      const ms = old && now - old.at < SAMPLE_TTL ? old.ms * .7 + latency * .3 : latency;
+      s.samples[kind] = { ms, at: now };
+    }
+    Object.assign(s, { failures: 0, cooldownUntil: 0, last_error: null, last_ok_at: now });
+    this.state.set(key, s);
+  }
+
+  failure(key, error) {
+    const now = Date.now();
+    const s = this.state.get(key) ?? { failures: 0 };
+    s.failures += 1;
+    s.last_error = String(error).slice(0, 300);
+    s.cooldownUntil = now + this.config.cooldown_ms;
+    this.state.set(key, s);
+  }
+
+  snapshot(kind = 'chat') {
+    return this.modelIds().map(model => {
+      const ranked = this.ranked(model, kind);
+      const targets = new Array(ranked.length);
+      ranked.forEach((t, i) => {
+        const s = this.state.get(t.key) ?? {};
+        targets[t.order] = {
+          key: t.key, provider: t.provider, upstream_model: t.model,
+          has_api_key: Boolean(t.providerConfig.api_key), quality: t.quality,
+          coding: kind === 'embeddings' ? null : this.coding.snapshot(t, familyOf(kind)),
+          eligible: t.eligible, ready: t.ready, latency_ms: t.latency_ms, rank: t.eligible ? i + 1 : null,
+          failures: s.failures ?? 0,
+          cooldown_until: t.ready ? null : new Date(s.cooldownUntil).toISOString(),
+          last_error: s.last_error ?? null,
+          last_ok_at: s.last_ok_at ? new Date(s.last_ok_at).toISOString() : null,
+        };
+      });
+      return { model, strategy: this.strategy(model), targets };
+    });
+  }
+}

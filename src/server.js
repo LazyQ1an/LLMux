@@ -1,0 +1,505 @@
+import http from 'node:http';
+import { once } from 'node:events';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { loadConfig } from './config.js';
+import { Router } from './router.js';
+import { familyOf } from './coding.js';
+import { withProviderKeys, saveProviderKey } from './provider-keys.js';
+import { forwardRequest, errorBody, normalizeUsage } from './proxy.js';
+
+export const VERSION = '0.2.0';
+const MAX_BODY = 16 * 1024 * 1024;
+const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
+const STATIC_ROUTES = {
+  '/': ['index.html', 'text/html; charset=utf-8'],
+  '/index.html': ['index.html', 'text/html; charset=utf-8'],
+  '/ui/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/ui/style.css': ['style.css', 'text/css; charset=utf-8'],
+  '/ui/logo.svg': ['logo.svg', 'image/svg+xml'],
+};
+
+export function resolveAdminKey(config) {
+  if (config.admin_key) return { key: config.admin_key, source: 'config' };
+  const file = path.join(path.dirname(config.db), 'admin.key');
+  if (fs.existsSync(file)) {
+    const key = fs.readFileSync(file, 'utf8').trim();
+    if (!key) throw new Error(`empty admin key file: ${file}`);
+    return { key, source: 'file', file };
+  }
+  const key = 'llmux-admin-' + crypto.randomBytes(24).toString('base64url');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, key + '\n', { mode: 0o600, flag: 'wx' });
+  return { key, source: 'generated', file };
+}
+
+function safeEqual(a, b) {
+  if (!a || !b) return false;
+  const ha = crypto.createHash('sha256').update(a).digest();
+  const hb = crypto.createHash('sha256').update(b).digest();
+  return crypto.timingSafeEqual(ha, hb);
+}
+
+function bearer(req) {
+  const h = req.headers.authorization || '';
+  const m = /^Bearer\s+(.+)$/i.exec(h);
+  if (m) return m[1].trim();
+  const x = req.headers['x-api-key'];
+  return typeof x === 'string' && x.trim() ? x.trim() : null;
+}
+
+function sendJson(res, status, data, headers = {}) {
+  if (res.writableEnded || res.destroyed) return;
+  const body = Buffer.from(JSON.stringify(data));
+  res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': body.length, ...headers });
+  res.end(body);
+}
+
+function sendRaw(res, status, contentType, body, headers = {}) {
+  if (res.writableEnded || res.destroyed) return;
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  res.writeHead(status, { 'content-type': contentType, 'content-length': buf.length, ...headers });
+  res.end(buf);
+}
+
+function jsonError(message, type = 'invalid_request_error', code = null) {
+  return { error: { message, type, code, param: null } };
+}
+
+function validName(name) {
+  return typeof name === 'string' && name.trim().length > 0 && name.trim().length <= 100;
+}
+
+function readJson(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    let size = 0;
+    let settled = false;
+    const finish = (v) => {
+      if (settled) return;
+      settled = true;
+      resolve(v);
+    };
+    req.on('data', (c) => {
+      if (settled) return;
+      size += c.length;
+      if (size > MAX_BODY) {
+        finish({ error: [413, 'request body too large'] });
+        req.resume();
+        return;
+      }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      try {
+        finish({ value: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') });
+      } catch {
+        finish({ error: [400, 'invalid JSON body'] });
+      }
+    });
+    req.on('error', () => finish({ error: [400, 'request stream error'] }));
+  });
+}
+
+export function createApp({ config, configPath, store }) {
+  let cfg = configPath ? withProviderKeys({ ...config, providers: structuredClone(config.providers) }) : config;
+  const adminKey = resolveAdminKey(cfg);
+  let router = new Router(cfg, store);
+  let ready = cfg.auto_discover ? router.sync() : Promise.resolve();
+  const startedAt = Date.now();
+
+  function reload() {
+    const next = withProviderKeys(loadConfig(configPath));
+    if (next.db !== cfg.db) {
+      throw new Error(`db path cannot change on reload (configured: ${next.db})`);
+    }
+    if (next.host !== cfg.host || next.port !== cfg.port) throw new Error('restart to change host or port');
+    const nextKey = resolveAdminKey(next);
+    const nextRouter = new Router(next, store, router);
+    router.retired = true;
+    cfg = next;
+    router = nextRouter;
+    ready = next.auto_discover ? router.sync() : Promise.resolve();
+    Object.assign(adminKey, { file: undefined }, nextKey);
+    return next;
+  }
+
+  async function handleInference(req, res, url, keyInfo) {
+    const parsed = await readJson(req);
+    if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
+    const body = parsed.value;
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return sendJson(res, 400, jsonError('body must be a JSON object'));
+    }
+
+    const model = body.model;
+    if (typeof model !== 'string' || !model.trim()) return sendJson(res, 400, jsonError('model must be a non-empty string'));
+    if (!router.has(model)) await ready;
+    if (res.destroyed) return;
+    const active = router;
+    if (!active.has(model)) {
+      return sendJson(res, 404, jsonError(`model "${model}" is not configured`, 'invalid_request_error', 'model_not_found'));
+    }
+
+    const endpoint = url.pathname.slice('/v1'.length);
+    const isChat = endpoint === '/chat/completions';
+    const stream = (isChat || endpoint === '/responses') && body.stream === true;
+    if (isChat && stream) {
+      if (body.stream_options == null) body.stream_options = {};
+      if (typeof body.stream_options !== 'object' || Array.isArray(body.stream_options)) {
+        return sendJson(res, 400, jsonError('stream_options must be an object'));
+      }
+      if (body.stream_options.include_usage === undefined) body.stream_options.include_usage = true;
+    }
+
+    const ts = Date.now();
+    const clientAc = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAc.abort();
+    });
+
+    const result = await forwardRequest({
+      router: active,
+      binding: endpoint === '/responses' && body.previous_response_id != null
+        ? store.responseTarget(keyInfo.id, model, body.previous_response_id) : undefined,
+      stream,
+      model,
+      endpoint,
+      body,
+      clientSignal: clientAc.signal,
+    });
+
+    const baseRecord = {
+      ts,
+      key_id: keyInfo.id,
+      key_name: keyInfo.name,
+      model,
+      endpoint: url.pathname,
+      stream,
+      attempts: result.attempts,
+    };
+    const elapsed = () => Date.now() - ts;
+
+    const target = result.target ?? result.error?.target;
+    const record = (status, ok, error, usage) => store.record({
+      ...baseRecord, provider: target?.provider, upstream_model: target?.model,
+      status, ok, error, latency_ms: elapsed(), ...usage,
+    });
+    if (result.aborted || clientAc.signal.aborted) return record(499, false, 'client disconnected');
+
+    const linkHeaders = { 'x-llmux-attempts': String(result.attempts) };
+    if (target) {
+      const header = value => /^[\x20-\x7e]+$/.test(value) ? value : encodeURIComponent(value);
+      linkHeaders['x-llmux-provider'] = header(target.provider);
+      linkHeaders['x-llmux-target'] = header(target.key);
+    }
+    if (result.error) {
+      const { status, body } = result.error;
+      sendRaw(res, status, 'application/json', body, linkHeaders);
+      return record(status, false, result.error.reason ?? 'all targets failed');
+    }
+
+    const { response, buffer, firstChunk } = result;
+    const { status, ok } = response;
+    const success = responseId => {
+      active.success(target.key, result.kind, result.latency);
+      if (endpoint === '/responses' && responseId && body.store !== false) {
+        store.rememberResponse(keyInfo.id, model, responseId, active.binding(target));
+      }
+    };
+    if (!firstChunk) {
+      const usage = ok ? normalizeUsage(result.payload?.usage) : undefined;
+      const succeeded = ok && !(endpoint === '/responses' && ['failed', 'incomplete', 'cancelled'].includes(result.payload?.status));
+      if (succeeded) success(result.payload?.id);
+      const payload = !ok && !buffer.length ? errorBody(`upstream returned HTTP ${status}`, 'upstream_error') : buffer;
+      sendRaw(res, status, response.headers.get('content-type') ?? 'application/json', payload, linkHeaders);
+      return record(status, succeeded, succeeded ? null : ok ? 'response incomplete' : `upstream HTTP ${status}`, usage);
+    }
+
+    res.writeHead(status, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      'x-accel-buffering': 'no',
+      ...linkHeaders,
+    });
+    const { tap } = result;
+    const write = async chunk => {
+      if (!res.write(chunk)) await once(res, 'drain', { signal: clientAc.signal });
+    };
+    let interrupted = false;
+    try {
+      await write(firstChunk);
+      for await (const chunk of response.body) {
+        tap.push(chunk);
+        if (tap.mismatch) break;
+        await write(chunk);
+      }
+    } catch {
+      interrupted = true;
+    }
+    const end = tap.finish();
+    if (tap.mismatch) {
+      active.blockMismatch(target);
+      res.destroy();
+      return record(status, false, 'upstream model mismatch', end.usage);
+    }
+    if (clientAc.signal.aborted) return record(499, false, 'client disconnected mid-stream', end.usage);
+    if (interrupted || !end.ok) {
+      active.failure(target.key, 'stream interrupted or incomplete');
+      if (interrupted) res.destroy();
+      else res.end();
+      return record(status, false, 'stream interrupted or incomplete', end.usage);
+    }
+    success(end.responseId);
+    res.end();
+    record(status, true, null, end.usage);
+  }
+
+  async function handleAdmin(req, res, url) {
+    const { pathname } = url;
+    const method = req.method;
+
+    if (method === 'GET' && pathname === '/admin/keys') {
+      return sendJson(res, 200, { keys: store.listKeys() });
+    }
+    if (method === 'POST' && pathname === '/admin/keys') {
+      const parsed = await readJson(req);
+      if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
+      const value = parsed.value;
+      if (!value || typeof value !== 'object' || Array.isArray(value) || ('name' in value && !validName(value.name))) {
+        return sendJson(res, 400, jsonError('expected a name (1-100 characters) or an empty object'));
+      }
+      const name = value.name?.trim() ?? `key-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}`;
+      return sendJson(res, 201, store.createKey(name));
+    }
+
+    const keyMatch = /^\/admin\/keys\/([^/]+)$/.exec(pathname);
+    if (keyMatch) {
+      const id = keyMatch[1];
+      if (method === 'PATCH') {
+        const parsed = await readJson(req);
+        if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
+        const patch = parsed.value;
+        if (!patch || typeof patch !== 'object' || (!('name' in patch) && !('disabled' in patch)) ||
+            ('disabled' in patch && typeof patch.disabled !== 'boolean') ||
+            ('name' in patch && !validName(patch.name))) {
+          return sendJson(res, 400, jsonError('expected a name (1-100 characters) or disabled (boolean)'));
+        }
+        const updated = store.updateKey(id, patch);
+        return updated ? sendJson(res, 200, updated) : sendJson(res, 404, jsonError('key not found', 'invalid_request_error', 'not_found'));
+      }
+      if (method === 'DELETE') {
+        return store.deleteKey(id)
+          ? sendJson(res, 200, { deleted: true, id })
+          : sendJson(res, 404, jsonError('key not found', 'invalid_request_error', 'not_found'));
+      }
+    }
+
+    if (method === 'GET' && pathname === '/admin/models') {
+      await ready;
+      const kind = url.searchParams.get('kind') ?? 'chat';
+      if (!['chat', 'chat_stream', 'responses', 'responses_stream', 'embeddings'].includes(kind)) {
+        return sendJson(res, 400, jsonError('unknown route type'));
+      }
+      return sendJson(res, 200, {
+        models: router.snapshot(kind), providers: router.providers(), require_verified: cfg.require_verified,
+        require_coding: cfg.require_coding, kind,
+      });
+    }
+    if (method === 'POST' && pathname === '/admin/provider-key' && configPath) {
+      const parsed = await readJson(req);
+      if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
+      const { provider, key } = parsed.value ?? {};
+      if (typeof provider !== 'string' || !Object.hasOwn(cfg.providers, provider) || !cfg.providers[provider].key_managed ||
+          typeof key !== 'string' || !/^[\x21-\x7e]{0,4096}$/.test(key)) {
+        return sendJson(res, 400, jsonError('请确认网关名称和密钥格式。配置文件中的密钥需在服务器修改。'));
+      }
+      try {
+        saveProviderKey(cfg, provider, key);
+        reload();
+        await ready;
+        return sendJson(res, 200, { saved: true, provider: router.providers()[provider] });
+      } catch {
+        return sendJson(res, 500, jsonError('保存或重载失败，请检查服务器配置。'));
+      }
+    }
+    if (method === 'POST' && pathname === '/admin/discover') {
+      await router.sync();
+      return sendJson(res, 200, { models: router.modelIds().length, providers: router.providers() });
+    }
+    if (method === 'POST' && pathname === '/admin/channel') {
+      const parsed = await readJson(req);
+      if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
+      const { key, action } = parsed.value ?? {};
+      const target = router.targets.get(key);
+      if (!target) return sendJson(res, 404, jsonError('unknown target'));
+      if (['coding', 'sample_on', 'sample_off'].includes(action)) {
+        const kind = parsed.value.kind ?? 'chat';
+        if (!['chat', 'chat_stream', 'responses', 'responses_stream'].includes(kind)) {
+          return sendJson(res, 400, jsonError('请选择对话或 Responses 接口'));
+        }
+        const family = familyOf(kind);
+        if (action === 'coding') {
+          if (!cfg.providers[target.provider].api_key) return sendJson(res, 400, jsonError('缺少上游密钥'));
+          router.coding.run(target, family).catch(() => console.error('Coding check failed'));
+          return sendJson(res, 202, { checking: true });
+        }
+        const enabled = action === 'sample_on';
+        if (!router.coding.setSampling(target, family, enabled)) {
+          return sendJson(res, 400, jsonError('先完成一次编程质检'));
+        }
+        return sendJson(res, 200, { sampling: enabled });
+      }
+      if (action === 'check') {
+        try {
+          return sendJson(res, 200, await router.check(target));
+        } catch {
+          return sendJson(res, 502, jsonError('质检未完成，请检查渠道是否支持对话接口并稍后重试。原结果保留。'));
+        }
+      }
+      if (action === 'disable' || action === 'enable') {
+        return sendJson(res, 200, router.setQuality(target, { disabled: action === 'disable' }));
+      }
+      if (action === 'reset' && router.quality(target).status === 'blocked') {
+        return sendJson(res, 200, router.setQuality(target, { status: 'unknown' }));
+      }
+      return sendJson(res, 400, jsonError('unknown action'));
+    }
+
+    if (method === 'GET' && pathname === '/admin/stats') {
+      const query = url.searchParams;
+      const now = new Date();
+      let from;
+      let to = now.getTime() + 1;
+      const dates = [];
+      if (query.has('from') || query.has('to')) {
+        from = Number(query.get('from') ?? 0);
+        to = Number(query.get('to') ?? to);
+        if (![from, to].every(n => Number.isSafeInteger(n) && Math.abs(n) <= 8.64e15) || from >= to) {
+          return sendJson(res, 400, jsonError('expected epoch milliseconds with from < to'));
+        }
+      } else {
+        const days = Number(query.get('days') ?? 7);
+        if (!Number.isInteger(days) || days < 1 || days > 365) {
+          return sendJson(res, 400, jsonError('days must be an integer in [1, 365]'));
+        }
+        from = now.getTime() - days * 86400_000;
+        if (query.get('calendar') === '1') {
+          // Match SQLite localtime even if the browser uses a different time zone.
+          for (let i = days - 1; i >= 0; i--) {
+            const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - i);
+            if (!dates.length) from = d.getTime();
+            dates.push([d.getFullYear(), d.getMonth() + 1, d.getDate()].map(v => String(v).padStart(2, '0')).join('-'));
+          }
+        }
+      }
+      const keyId = query.get('key_id');
+      const page = Number(query.get('page') ?? 1);
+      if ((query.has('key_id') && !/^(admin|[a-f0-9]{12})$/.test(keyId)) || !Number.isSafeInteger(page) || page < 1 || page > 1e8) {
+        return sendJson(res, 400, jsonError('invalid key_id or page'));
+      }
+      const stats = store.stats({ from, to, hourly: dates.length === 1, keyId, page });
+      const range = { from: new Date(from).toISOString(), to: new Date(to).toISOString() };
+      if (dates.length) range.dates = dates;
+      return sendJson(res, 200, { range, ...stats });
+    }
+
+    if (method === 'POST' && pathname === '/admin/reload') {
+      try {
+        reload();
+        await ready;
+        return sendJson(res, 200, { reloaded: true, models: router.modelIds().length });
+      } catch (e) {
+        return sendJson(res, 400, jsonError(e.message, 'configuration_error'));
+      }
+    }
+
+    return sendJson(res, 404, jsonError('not found', 'invalid_request_error', 'not_found'));
+  }
+
+  async function handler(req, res) {
+    res.setHeader('x-content-type-options', 'nosniff');
+    res.setHeader('cache-control', 'no-store');
+    res.setHeader('content-security-policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
+    const url = URL.parse(req.url, 'http://localhost');
+    if (!url) return sendJson(res, 400, jsonError('invalid request URL'));
+    const { pathname } = url;
+
+    if (req.method === 'GET' && Object.hasOwn(STATIC_ROUTES, pathname)) {
+      const [file, type] = STATIC_ROUTES[pathname];
+      try {
+        const body = await fs.promises.readFile(path.join(PUBLIC_DIR, file));
+        if (!res.writableEnded) {
+          res.writeHead(200, { 'content-type': type, 'content-length': body.length, 'cache-control': 'no-cache' });
+          res.end(body);
+        }
+      } catch {
+        sendJson(res, 404, jsonError('not found', 'invalid_request_error', 'not_found'));
+      }
+      return;
+    }
+
+    if (pathname === '/health' && req.method === 'GET') {
+      return sendJson(res, 200, {
+        ok: true,
+        service: 'llmux',
+        version: VERSION,
+        uptime_s: Math.floor((Date.now() - startedAt) / 1000),
+        models: router.modelIds().length,
+      });
+    }
+
+    const token = bearer(req);
+    const isAdmin = Boolean(token) && safeEqual(token, adminKey.key);
+    if (pathname === '/admin' || pathname.startsWith('/admin/')) {
+      if (!isAdmin) {
+        return sendJson(res, 401, jsonError('invalid admin key', 'authentication_error'), { 'www-authenticate': 'Bearer' });
+      }
+      return handleAdmin(req, res, url);
+    }
+
+    if (pathname.startsWith('/v1/')) {
+      let keyInfo = null;
+      if (isAdmin) keyInfo = { id: 'admin', name: 'admin' };
+      else keyInfo = store.authenticate(token);
+      if (!keyInfo) {
+        return sendJson(res, 401, jsonError('invalid API key', 'authentication_error', 'invalid_api_key'), {
+          'www-authenticate': 'Bearer',
+        });
+      }
+
+      if (pathname === '/v1/models' && req.method === 'GET') {
+        await ready;
+        const created = Math.floor(startedAt / 1000);
+        return sendJson(res, 200, {
+          object: 'list',
+          data: router.modelIds().map((id) => ({ id, object: 'model', created, owned_by: 'llmux' })),
+        });
+      }
+
+      if (req.method === 'POST' && (pathname === '/v1/chat/completions' || pathname === '/v1/embeddings' || pathname === '/v1/responses')) {
+        return handleInference(req, res, url, keyInfo);
+      }
+
+      return sendJson(res, 404, jsonError(`unknown endpoint ${req.method} ${pathname}`, 'invalid_request_error', 'not_found'));
+    }
+
+    return sendJson(res, 404, jsonError('not found', 'invalid_request_error', 'not_found'));
+  }
+
+  const server = http.createServer((req, res) => {
+    handler(req, res).catch(err => {
+      console.error('Request failed:', err.message);
+      if (res.headersSent) res.destroy();
+      else sendJson(res, 500, jsonError('internal server error', 'api_error'));
+    });
+  });
+  const sampling = setInterval(() => {
+    router.coding.sample().catch(() => console.error('Scheduled check failed'));
+  }, 60_000).unref();
+  server.once('close', () => clearInterval(sampling));
+  return { server, get router() { return router; }, get ready() { return ready; }, adminKey, reload, getConfig: () => cfg };
+}

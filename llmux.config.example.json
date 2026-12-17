@@ -1,0 +1,24 @@
+{
+  "host": "127.0.0.1",
+  "port": 8787,
+  "admin_key": "${LLMUX_ADMIN_KEY}",
+  "db": "./data/llmux.db",
+  "timeout_ms": 60000,
+  "cooldown_ms": 30000,
+  "auto_discover": true,
+  "require_verified": true,
+  "require_coding": true,
+  "providers": {
+    "east": {
+      "base_url": "https://east.example.com/v1",
+      "api_key": "${GATEWAY_A_KEY}"
+    },
+    "west": {
+      "base_url": "https://west.example.com/v1",
+      "api_key": "${GATEWAY_B_KEY}",
+      "aliases": {
+        "openai/gpt-4o-mini": "gpt-4o-mini"
+      }
+    }
+  }
+}
