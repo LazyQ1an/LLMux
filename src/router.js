@@ -186,6 +186,19 @@ export class Router {
     return this.ranked(model, kind).filter(t => t.eligible);
   }
 
+  canBridgeChat(target) {
+    return this.coding.get(target, 'responses')?.status === 'passed' && this.eligible(target, 'responses_stream');
+  }
+
+  clientModels(kind) {
+    return this.modelIds().filter(id => this.groups.get(id).some(t => {
+      if (kind === 'embeddings' || kind === 'responses') return this.eligible(t, kind);
+      if (this.eligible(t, 'chat') || this.canBridgeChat(t)) return true;
+      return !kind && (this.eligible(t, 'responses') ||
+        (/(^|[\/._-])embed(dings?)?([\/._-]|$)/i.test(t.model) && this.eligible(t, 'embeddings')));
+    }));
+  }
+
   success(key, kind, latency) {
     const now = Date.now();
     const s = this.state.get(key) ?? {};
@@ -224,6 +237,7 @@ export class Router {
         targets[t.order] = {
           key: t.key, provider: t.provider, upstream_model: t.model,
           has_api_key: Boolean(t.providerConfig.api_key), quality: t.quality,
+          via_responses: kind.startsWith('chat') && !t.eligible && this.canBridgeChat(t),
           coding: kind === 'embeddings' ? null : this.coding.snapshot(t, familyOf(kind)),
           eligible: t.eligible, ready: t.ready, latency_ms: t.latency_ms, rank: t.eligible ? i + 1 : null,
           failures: s.failures ?? 0,

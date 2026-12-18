@@ -132,7 +132,9 @@ export class Store {
   // ---- Usage ----
 
   today(id, midnight = new Date().setHours(0, 0, 0, 0)) {
-    return this.db.prepare(`SELECT COUNT(*) AS requests, COALESCE(SUM(total_tokens),0) AS tokens,
+    // Keep local rejections in the audit log, but never spend a daily slot
+    // when no provider was contacted. Legacy records have NULL attempts.
+    return this.db.prepare(`SELECT COUNT(*) FILTER (WHERE attempts IS NOT 0) AS requests, COALESCE(SUM(total_tokens),0) AS tokens,
       COALESCE(SUM(cost_usd),0) AS usd, COUNT(*) FILTER (WHERE ok=1 AND cost_usd IS NULL) AS unpriced,
       COUNT(*) FILTER (WHERE ok=1 AND total_tokens=0) AS missing
       FROM requests WHERE key_id=? AND ts>=?`).get(id, midnight);

@@ -299,7 +299,7 @@ test('panel keys persist securely, cannot replace fixed keys and are never retur
   assert.equal((await request('/v1/chat/completions', { model: 'other' })).status, 200);
   assert.equal(requests[0].auth, 'Bearer test-value');
   assert.equal((await set('manual', '')).status, 200);
-  assert.equal((await request('/v1/chat/completions', { model: 'other' })).status, 503);
+  assert.equal((await request('/v1/chat/completions', { model: 'other' })).status, 400);
 });
 
 test('active failures pause only the affected model and family, verify immediately, then recover after five hours', async t => {
@@ -411,8 +411,8 @@ test('manual and batch probes can repeat without authorizing a new channel or ch
   assert.equal(first.first_check, false);
   assert.equal(first.next_quality_at, morning(Date.now(), 1));
   const noChat = await request('/v1/chat/completions', { model: 'agent', messages: [] });
-  assert.equal(noChat.status, 503);
-  assert.match((await noChat.json()).error.message, /POST \/v1\/responses/);
+  assert.equal(noChat.status, 400);
+  assert.match((await noChat.json()).error.message, /messages/);
   app.reload();
   assert.equal((await action('coding', 'responses_stream')).status, 409);
   assert.equal((await batch('coding')).status, 409);
@@ -534,6 +534,195 @@ test('resetting a model mismatch invalidates previous coding passes and never re
   }
   assert.equal(app.router.coding.get(target, 'chat').opt_in, false);
   assert.equal(requests.length, 0);
+});
+
+function bridgeStream(res, events) {
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  for (const event of events) {
+    const data = Buffer.from('data: ' + JSON.stringify(event) + '\r\n\r\n');
+    res.write(data.subarray(0, 11));
+    res.write(data.subarray(11));
+  }
+  res.end('data: [DONE]\n\n');
+}
+
+const successEvent = (output, model = 'model') => ({
+  type: 'response.completed',
+  response: { model, status: 'completed', output, usage: {
+    input_tokens: 50, output_tokens: 9, total_tokens: 59, input_tokens_details: { cached_tokens: 10 },
+  } },
+});
+const reply = text => ({ type: 'message', content: [{ type: 'output_text', text }] });
+const hello = { model: 'agent', messages: [{ role: 'user', content: 'hi' }] };
+
+function streamObjects(raw) {
+  assert.ok(raw.endsWith('data: [DONE]\n\n'));
+  return raw.split('\n').filter(s => s.startsWith('data: {')).map(s => JSON.parse(s.slice(6)));
+}
+
+test('strict model list, local errors, key limits and route health agree before and after verification', async t => {
+  const { app, request, store, requests } = await gateway(t, (_, res) =>
+    bridgeStream(res, [successEvent([reply('你好')])]), { require_coding: true });
+  const { router } = app;
+  const target = router.targets.get('a/model');
+  const key = store.createKey('testing', { requests: 1 });
+  const list = async (kind = '') => (await (await request('/v1/models' + kind, undefined, key.key)).json()).data.map(m => m.id);
+  const send = () => request('/v1/chat/completions', hello, key.key);
+  router.coding.save(target, 'responses', { error: 'HTTP 503' });
+  router.coding.save(router.targets.get('b/model'), 'responses', { error: 'HTTP 403' });
+  assert.deepEqual(await list(), []);
+  for (let i = 0; i < 3; i++) {
+    const rejected = await send();
+    assert.equal(rejected.status, 400);
+    assert.equal(rejected.headers.get('x-llmux-attempts'), '0');
+    assert.equal(rejected.headers.get('x-should-retry'), 'false');
+    const { error } = await rejected.json();
+    assert.equal(error.code, 'no_eligible_channel');
+    assert.match(error.message, /HTTP 503.*HTTP 403/);
+  }
+  assert.equal(requests.length, 0);
+  assert.equal(store.today(key.id).requests, 0);
+  router.coding.save(target, 'responses', { status: 'passed', paused: true });
+  assert.deepEqual(await list(), []);
+  router.coding.save(target, 'responses', { status: 'passed' });
+  assert.deepEqual(await list(), ['agent']);
+  assert.deepEqual(await list('?kind=chat'), ['agent']);
+  assert.deepEqual(await list('?kind=responses'), ['agent']);
+  assert.equal(router.snapshot('chat')[0].targets[0].via_responses, true);
+  const res = await send();
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).choices[0].message.content, '你好');
+  assert.equal(store.today(key.id).requests, 1);
+  assert.equal((await send()).status, 429);
+  assert.equal(requests.length, 1);
+  assert.equal(store.stats({ from: 0, to: Date.now() + 1 }).totals.errors, 3);
+  router.blockMismatch(target);
+  assert.deepEqual(await list(), []);
+});
+
+for (const stream of [true, false]) {
+  test('Chat client can use a verified Responses route with long history, tools and usage, stream=' + stream, async t => {
+    const fn = { type: 'function_call', call_id: 'call_x', name: 'find', arguments: '{"path":"a"}' };
+    const second = { ...fn, call_id: 'call_y', arguments: '{"path":"b"}' };
+    const { app, request, requests, store } = await gateway(t, (_, res) => bridgeStream(res, [
+      { type: 'response.created', response: { model: 'model' } },
+      { type: 'response.output_text.delta', output_index: 0, delta: '你' },
+      { type: 'response.output_text.done', output_index: 0, text: '你好' },
+      { type: 'response.output_item.added', output_index: 1, item: { ...fn, arguments: '' } },
+      { type: 'response.function_call_arguments.delta', output_index: 1, delta: '{"path":' },
+      { type: 'response.function_call_arguments.delta', output_index: 1, delta: '"a"}' },
+      { type: 'response.function_call_arguments.done', output_index: 1, arguments: fn.arguments },
+      { type: 'response.output_item.done', output_index: 1, item: fn },
+      successEvent([reply('你好'), fn, second]),
+    ]), { require_coding: true });
+    const { router } = app;
+    const target = router.targets.get('a/model');
+    router.coding.save(target, 'responses', { status: 'passed' });
+    const history = [
+      { role: 'system', content: 'context\n'.repeat(40000) }, { role: 'user', content: 'read' },
+      { role: 'assistant', content: null, tool_calls: [
+        { id: 'prior', type: 'function', function: { name: 'find', arguments: '{"path":"c"}' } },
+      ] },
+      { role: 'tool', tool_call_id: 'prior', content: 'file text' }, ...hello.messages,
+    ];
+    const params = { type: 'object', properties: { path: { type: 'string' } } };
+    const res = await request('/v1/chat/completions', {
+      model: 'agent', stream, messages: history, max_tokens: 500, reasoning_effort: 'high',
+      tools: [{ type: 'function', function: { name: 'find', parameters: params } }],
+      tool_choice: { type: 'function', function: { name: 'find' } }, parallel_tool_calls: true,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-llmux-upstream-api'), 'responses');
+    assert.equal(res.headers.get('x-llmux-attempts'), '1');
+    const [{ url, body }] = requests;
+    assert.equal(url, '/a/responses');
+    assert.equal(body.model, 'model');
+    assert.equal(body.max_output_tokens, 500);
+    assert.equal(body.stream, true);
+    assert.equal(body.store, false);
+    assert.equal(body.parallel_tool_calls, true);
+    assert.deepEqual(body.reasoning, { effort: 'high' });
+    assert.deepEqual(body.tools, [{ type: 'function', name: 'find', parameters: params, strict: false }]);
+    assert.deepEqual(body.tool_choice, { type: 'function', name: 'find' });
+    assert.deepEqual(body.input, [history[0], history[1],
+      { type: 'function_call', name: 'find', call_id: 'prior', arguments: '{"path":"c"}' },
+      { type: 'function_call_output', call_id: 'prior', output: 'file text' }, history[4]]);
+    if (stream) {
+      const objects = streamObjects(await res.text());
+      const deltas = objects.flatMap(o => o.choices.map(c => c.delta));
+      assert.equal(deltas[0].role, 'assistant');
+      assert.equal(deltas.map(d => d.content).join(''), '你好');
+      const tools = deltas.flatMap(d => d.tool_calls ?? []);
+      assert.deepEqual(tools.flatMap(c => c.id ?? []), ['call_x', 'call_y']);
+      assert.equal(tools.filter(c => c.index === 0).map(c => c.function.arguments).join(''), fn.arguments);
+      assert.equal(objects.at(-2).choices[0].finish_reason, 'tool_calls');
+      assert.equal(objects.at(-1).usage.total_tokens, 59);
+    } else {
+      const data = await res.json();
+      assert.equal(data.object, 'chat.completion');
+      const { message, finish_reason } = data.choices[0];
+      assert.equal(message.content, '你好');
+      assert.equal(finish_reason, 'tool_calls');
+      assert.equal(message.tool_calls.length, 2);
+      assert.equal(message.tool_calls[1].function.arguments, second.arguments);
+      assert.equal(data.usage.prompt_tokens, 50);
+    }
+    const log = store.db.prepare('SELECT * FROM requests').all();
+    assert.equal(log.length, 1);
+    assert.equal(log[0].endpoint, '/v1/chat/completions');
+    assert.equal(log[0].cached_tokens, 10);
+    assert.equal(log[0].total_tokens, 59);
+    assert.equal(router.coding.get(target, 'chat'), undefined);
+    assert.equal(router.eligible(target, 'chat'), false);
+  });
+}
+
+test('verified native Chat goes first, then Responses on failure, with no extra stream usage when disabled', async t => {
+  const { app, request, store, requests } = await gateway(t, (item, res) => {
+    if (item.url.endsWith('/chat/completions')) return res.writeHead(503).end();
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify(successEvent([reply('OK')]).response));
+  }, { require_coding: true });
+  const { router } = app;
+  router.coding.save(router.targets.get('a/model'), 'chat', { status: 'passed' });
+  router.coding.save(router.targets.get('b/model'), 'responses', { status: 'passed' });
+  const res = await request('/v1/chat/completions', { ...hello, stream: true, stream_options: { include_usage: false } });
+  assert.equal(res.headers.get('x-llmux-attempts'), '2');
+  const chunks = streamObjects(await res.text());
+  assert.equal(chunks[0].choices[0].delta.content, 'OK');
+  assert.ok(chunks.every(x => !x.usage));
+  assert.deepEqual(requests.map(r => r.url), ['/a/chat/completions', '/b/responses']);
+  assert.equal(store.db.prepare('SELECT total_tokens FROM requests').get().total_tokens, 59);
+});
+
+test('bridged streams fail over before content, quarantine substitutions, and never replay partial output', async t => {
+  let mode = 'wrong';
+  const { app, request, requests } = await gateway(t, (item, res) => {
+    if (item.url.startsWith('/a/')) return bridgeStream(res, [successEvent([reply('private')], 'different')]);
+    if (mode === 'partial') return bridgeStream(res, [{ type: 'response.output_text.delta', delta: 'partial' }]);
+    if (mode === 'input') return bridgeStream(res, [{ type: 'response.failed',
+      response: { error: { code: 'unsupported_parameter', message: 'private' } } }]);
+    bridgeStream(res, [successEvent([reply('right')])]);
+  }, { require_coding: true });
+  const { router } = app;
+  for (const name of ['a/model', 'b/model']) router.coding.save(router.targets.get(name), 'responses', { status: 'passed' });
+  const send = () => request('/v1/chat/completions', { ...hello, stream: true });
+  const initial = await send();
+  assert.equal(initial.headers.get('x-llmux-attempts'), '2');
+  const body = await initial.text();
+  assert.doesNotMatch(body, /private/);
+  assert.match(body, /right/);
+  assert.equal(router.quality(router.targets.get('a/model')).status, 'blocked');
+  mode = 'input';
+  const invalid = await send();
+  assert.equal(invalid.status, 400);
+  assert.doesNotMatch(await invalid.text(), /private/);
+  mode = 'partial';
+  const partial = await (await send()).text();
+  assert.match(partial, /partial/);
+  assert.match(partial, /stream_interrupted/);
+  assert.doesNotMatch(partial, /\[DONE\]/);
+  assert.equal(requests.length, 4);
 });
 
 test('the API listener explains the base path, normalizes public paths and never accepts an admin key or serves the panel', async t => {

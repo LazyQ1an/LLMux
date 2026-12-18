@@ -1,4 +1,5 @@
 import { apiProblem, matchesModel, upstreamHeaders, upstreamProblem } from './channels.js';
+import { chatToResponses, chatResponse } from './chat-bridge.js';
 
 const RETRY_STATUS = new Set([401, 402, 403, 404, 408, 429]);
 const INPUT_ERRORS = new Set(['context_length_exceeded', 'unsupported_parameter', 'invalid_request_error', 'invalid_value']);
@@ -15,35 +16,83 @@ export function joinUrl(base, endpoint) {
   return base + (endpoint.startsWith('/') ? endpoint : '/' + endpoint);
 }
 
-// No response bytes have been sent downstream here. Finish buffering JSON or
-// wait for the first SSE data line before committing to a target.
-export async function forwardRequest({ router, model, endpoint, body, stream, clientSignal, binding, priced }) {
+function unavailable(router, model, kind) {
+  const group = router.ranked(model, kind);
+  const families = kind.startsWith('chat') ? ['chat', 'responses'] : kind.startsWith('responses') ? ['responses'] : [];
+  const enabled = group.filter(t => t.providerConfig.api_key && !t.quality.disabled && t.quality.status !== 'blocked');
+  const checks = enabled.flatMap(t => families.map(f => router.coding.get(t, f))).filter(Boolean);
+  const paused = checks.some(c => c.paused && c.status === 'passed');
+  const causes = [...new Set(checks.flatMap(c => [c.incident, c.error, c.status === 'blocked' && c.reason])
+    .filter(Boolean))].slice(0, 3);
+  const reason = !group.some(t => t.providerConfig.api_key) ? '上游尚未配置密钥' :
+    !enabled.length ? '该模型的渠道已停用或隔离' : paused ? '上游网关状态异常，模型渠道已暂停，等待可用性复测' :
+      '该模型没有通过所需质检的渠道';
+  const detail = causes.length ? '。最近检测结果为' + causes.join('、') : '';
+  const hint = kind.startsWith('responses') && router.candidates(model, 'chat').length
+    ? '。可改用 Chat Completions（POST /v1/chat/completions）。'
+    : '。请从 GET /v1/models 选择可用模型，或联系管理员检查渠道。';
+  return { attempts: 0, error: {
+    status: paused ? 503 : 400, reason: reason + detail,
+    body: errorBody(reason + detail + hint, paused ? 'upstream_error' : 'configuration_error',
+      paused ? 'upstream_unavailable' : 'no_eligible_channel'),
+  } };
+}
+
+export async function forwardRequest(options) {
+  const { router, model, endpoint, body, stream, clientSignal, priced } = options;
   const kind = endpoint === '/embeddings' ? 'embeddings' :
     (endpoint === '/responses' ? 'responses' : 'chat') + (stream ? '_stream' : '');
   let targets = router.candidates(model, kind);
   if (endpoint === '/responses' && body.previous_response_id != null) {
-    targets = targets.filter(t => router.binding(t) === binding);
+    targets = targets.filter(t => router.binding(t) === options.binding);
     if (!targets.length) return { attempts: 0, error: {
       status: 409, reason: 'previous response route unavailable',
       body: errorBody('Original response route unavailable. Resend full history without previous_response_id.',
         'invalid_request_error', 'previous_response_route_unavailable'),
     } };
   }
-  if (priced && targets.length) {
-    targets = targets.filter(t => priced(t.model));
-    if (!targets.length) return { attempts: 0, error: { status: 429, reason: '缺少模型定价',
+  const compatible = endpoint === '/chat/completions'
+    ? router.candidates(model, 'responses_stream').filter(t => router.canBridgeChat(t)) : [];
+  if (!targets.length && !compatible.length) return unavailable(router, model, kind);
+  const allowed = t => !priced || priced(t.model);
+  targets = targets.filter(allowed);
+  const fallback = compatible.filter(allowed);
+  if (!targets.length && !fallback.length) return { attempts: 0, error: { status: 429, reason: '缺少模型定价',
       body: errorBody('该密钥设置了预算，但当前模型渠道缺少定价。请联系管理员。', 'insufficient_quota', 'price_unavailable') } };
+  let native;
+  if (targets.length) {
+    native = await dispatch(options, targets, kind, fallback.length > 0);
+    if (!native?.error || native.error.status < 500 || clientSignal.aborted) return native;
   }
+  const verified = fallback.filter(t => router.canBridgeChat(t));
+  if (!verified.length) return native ?? unavailable(router, model, kind);
+  let converted;
+  try { converted = chatToResponses(body); }
+  catch (error) {
+    const reason = '此模型需通过 Responses 兼容 Chat。' + error.message;
+    return native ?? { attempts: 0, error: { status: 400, reason,
+      body: errorBody(reason, 'invalid_request_error', 'unsupported_chat_request') } };
+  }
+  const result = await dispatch({ ...options, body: converted, endpoint: '/responses', client: body },
+    verified, 'responses_stream');
+  result.attempts += native?.attempts ?? 0;
+  result.bridged = true;
+  return result;
+}
+
+// No response bytes have been sent downstream here. Finish buffering JSON or
+// wait for the first SSE data line before committing to a target.
+async function dispatch({ router, model, endpoint, body, stream, clientSignal, client }, targets, kind, hasFallback = false) {
   let attempts = 0;
   let lastError;
 
   for (const [index, target] of targets.entries()) {
     if (clientSignal.aborted) return { aborted: true, attempts };
-    if (!router.eligible(target, kind)) continue;
+    if (client ? !router.canBridgeChat(target) : !router.eligible(target, kind)) continue;
     const provider = target.providerConfig;
     const ac = new AbortController();
     const normalTimeout = target.timeout_ms ?? provider.timeout_ms ?? router.config.timeout_ms;
-    const timeout = stream && index + 1 < targets.length && router.config.first_byte_timeout_ms
+    const timeout = stream && (index + 1 < targets.length || hasFallback) && router.config.first_byte_timeout_ms
       ? Math.min(normalTimeout, router.config.first_byte_timeout_ms) : normalTimeout;
     const timer = setTimeout(() => ac.abort(), timeout);
     const signal = AbortSignal.any([ac.signal, clientSignal]);
@@ -66,11 +115,11 @@ export async function forwardRequest({ router, model, endpoint, body, stream, cl
 
     try {
       const headers = upstreamHeaders(provider);
-      const response = await fetch(joinUrl(provider.base_url, endpoint), {
+      const upstream = await fetch(joinUrl(provider.base_url, endpoint), {
         method: 'POST', headers, signal, redirect: 'error',
         body: JSON.stringify({ ...body, model: target.model }),
       });
-      const { status } = response;
+      const { status } = upstream;
       if (RETRY_STATUS.has(status) || status >= 500) {
         // A failing upstream may leave its error body open indefinitely.
         const reason = (HTTP_CAUSE[status] ?? '上游服务异常') + ' (HTTP ' + status + ')';
@@ -79,11 +128,13 @@ export async function forwardRequest({ router, model, endpoint, body, stream, cl
         ac.abort();
         continue;
       }
-      const type = response.headers.get('content-type')?.toLowerCase() ?? '';
-      if (response.ok && type.includes('text/html')) {
+      if (upstream.ok && upstream.headers.get('content-type')?.includes('text/html')) {
         rejectUpstream('上游返回网页，预期为 API 响应');
         continue;
       }
+      const bridgeState = {};
+      const response = client && upstream.ok ? await chatResponse(upstream, target, client, bridgeState) : upstream;
+      const type = response.headers.get('content-type')?.toLowerCase() ?? '';
       if (response.ok && stream && !type.includes('application/json')) {
         const reader = response.body.getReader();
         try {
@@ -117,7 +168,7 @@ export async function forwardRequest({ router, model, endpoint, body, stream, cl
             continue;
           }
           const firstChunk = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
-          return { response, target, attempts, firstChunk, tap, kind, cancel: () => ac.abort(), latency: performance.now() - started };
+          return { response, target, attempts, firstChunk, tap, kind, bridgeState, cancel: () => ac.abort(), latency: performance.now() - started };
         } finally {
           reader.releaseLock();
         }
@@ -153,7 +204,16 @@ export async function forwardRequest({ router, model, endpoint, body, stream, cl
       return { response, target, attempts, buffer, payload, kind, latency: performance.now() - started };
     } catch (error) {
       if (clientSignal.aborted) return { aborted: true, attempts };
+      if (error.mismatch) {
+        rejectUpstream('上游返回模型不匹配', true);
+        continue;
+      }
+      if (INPUT_ERRORS.has(error.apiCode)) {
+        rejectInput(error.apiCode);
+        continue;
+      }
       const timedOut = ac.signal.aborted;
+      ac.abort();
       const message = timedOut ? '上游响应超时 (' + timeout + ' ms)' :
         error.message === 'empty upstream stream' ? '上游未返回有效流式数据' : upstreamProblem(error);
       router.failure(target.key, message, kind);
@@ -171,23 +231,7 @@ export async function forwardRequest({ router, model, endpoint, body, stream, cl
     lastError.body = errorBody('上游网关状态异常，当前模型没有可用渠道。最后一次失败原因为' +
       lastError.reason + '，请稍后重试。', 'upstream_error', 'upstream_unavailable');
   }
-  const group = router.ranked(model, kind);
-  const paused = group.some(t => kind !== 'embeddings' && router.coding.get(t, kind.startsWith('responses') ? 'responses' : 'chat')?.paused);
-  const reason = paused ? '上游网关状态异常，模型渠道暂停中，等待复检' :
-    group.every(t => !t.providerConfig.api_key) ? '上游尚未配置密钥' : '该接口没有已启用且符合质检要求的渠道';
-  const other = endpoint === '/responses' ? 'chat' : 'responses';
-  const hint = !lastError && kind !== 'embeddings' && router.candidates(model, other).length
-    ? '。该模型可改用 ' + (other === 'responses' ? 'Responses（POST /v1/responses）' : 'Chat Completions（POST /v1/chat/completions）') + '。'
-    : '，请稍后重试或联系管理员。';
-  return {
-    error: lastError ?? {
-      status: 503,
-      reason,
-      body: errorBody(reason + hint, paused ? 'upstream_error' : 'configuration_error',
-        paused ? 'upstream_unavailable' : 'no_eligible_channel'),
-    },
-    attempts,
-  };
+  return lastError ? { error: lastError, attempts } : unavailable(router, model, kind);
 }
 
 export function normalizeUsage(usage) {

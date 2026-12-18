@@ -409,10 +409,11 @@ function renderKeys({ keys }) {
     table(['名称 / 前缀', '状态', '今日用量 / 上限', '今日估算 / 预算', '最近使用', '操作'], rows, '还没有 API 密钥，点击“创建密钥”开始接入。')));
 }
 
+const routable = t => t.eligible || t.via_responses;
 function updateSetup({ models, require_verified, require_coding, kind }) {
   const targets = models.flatMap(m => m.targets);
   const configured = targets.some(t => t.has_api_key);
-  const available = targets.some(t => t.eligible);
+  const available = targets.some(routable);
   $('#setup').hidden = available;
   $('#setup-text').textContent = !configured ? '请在模型路由填写上游密钥并同步模型。' : require_verified || require_coding
     ? '当前' + (kind?.startsWith('responses') ? ' Responses' : '对话') + '视图尚无可用渠道，请检查对应接口的质检和启用状态。'
@@ -463,7 +464,7 @@ function targetRow(t) {
   const q = t.quality;
   const c = t.coding ?? {};
   const blocked = q.status === 'blocked' || c.status === 'blocked';
-  const status = !t.has_api_key ? '缺少密钥' : q.disabled ? '已停用' : c.paused ? '已暂停' : blocked ? '已隔离' :
+  const status = !t.has_api_key ? '缺少密钥' : q.disabled ? '已停用' : t.via_responses ? '经 Responses' : c.paused ? '已暂停' : blocked ? '已隔离' :
     !t.eligible ? '待验证' : !t.ready ? '冷却中' : t.rank === 1 ? '首选' : '备用';
   const speed = t.latency_ms != null ? fmt(t.latency_ms) + ' ms'
     : c.status === 'passed' && !c.error && c.latency_ms != null
@@ -496,7 +497,7 @@ function targetRow(t) {
     !c.checking && c.request_count ? c.request_count + ' 次请求' : '',
     !c.checking && checked ? '上次 ' + checkTime(checked) : ''].filter(Boolean).join(' · ');
   return [
-    stack(t.provider, t.upstream_model), badge(status, status === '首选' ? 'warn' : t.eligible ? 'ok' : 'off'),
+    stack(t.provider, t.upstream_model), badge(status, status === '首选' ? 'warn' : routable(t) ? 'ok' : 'off'),
     speed, stack(reason, detail),
     stack(t.failures ? t.failures + ' 次失败' : time(t.last_ok_at), c.incident ?? t.last_error ?? ''), actions,
   ];
@@ -617,7 +618,7 @@ function renderGroups() {
       const [name, status, speed, quality, last, buttons] = targetRow(t);
       const rate = t.price;
       const details = el('div', 'channel-grid', stack('业务延迟', speed), stack('质量检查', quality),
-        stack('可用性', t.coding ? probeResult(t.coding) : '无需对话检测'), stack('最近成功 / 异常', last));
+        stack(t.via_responses ? '原生 Chat 可用性' : '可用性', t.coding ? probeResult(t.coding) : '无需对话检测'), stack('最近成功 / 异常', last));
       return el('section', 'card channel', el('div', 'card-head', name, status), details,
         el('div', 'channel-foot', el('small', 'muted', rate
           ? '每百万 Token · 输入 ' + usd(rate.input) + ' / 输出 ' + usd(rate.output) +
@@ -625,7 +626,7 @@ function renderGroups() {
           : '暂无匹配的参考价格'), buttons));
     });
     $('#groups').replaceChildren(el('div', 'group-title', el('h2', '', selected.model),
-      el('span', 'muted', targets.filter(t => t.eligible).length + ' / ' + targets.length + ' 可路由')), ...rows);
+      el('span', 'muted', targets.filter(routable).length + ' / ' + targets.length + ' 可路由')), ...rows);
     return;
   }
   const query = $('#query').value.trim().toLowerCase();
@@ -637,14 +638,14 @@ function renderGroups() {
     .filter(t => t.coding?.sampling || t.coding?.checking || t.coding?.booked || t.coding?.availability || issue(t) || t.coding?.attempted_at)
     .map(t => ({ m, t }))).sort((a, b) => Boolean(issue(b.t)) - Boolean(issue(a.t)))
     : matches.filter(m => {
-      const valid = m.targets.some(t => t.eligible);
+      const valid = m.targets.some(routable);
       if (mode === 'ready') return valid;
       if (mode === 'issues') return m.targets.some(issue);
       if (mode === 'unverified') return !valid && m.targets.some(t => !t.coding?.status && !t.quality.disabled && !issue(t));
       return true;
-    }).sort((a, b) => Number(b.targets.some(t => t.eligible)) - Number(a.targets.some(t => t.eligible)));
+    }).sort((a, b) => Number(b.targets.some(routable)) - Number(a.targets.some(routable)));
   updateBatchButton(checks ? items.map(i => i.t) : items.flatMap(matching)
-    .filter(t => mode === 'all' || (mode === 'ready' && t.eligible) || (mode === 'issues' && issue(t)) ||
+    .filter(t => mode === 'all' || (mode === 'ready' && routable(t)) || (mode === 'issues' && issue(t)) ||
       (mode === 'unverified' && !t.eligible && !t.coding?.status && !issue(t))), checks);
   const pages = Math.max(1, Math.ceil(items.length / 10));
   const page = state.groupPage = Math.min(state.groupPage, pages);
@@ -660,14 +661,14 @@ function renderGroups() {
       stack(verdict, checkTime(c.attempted_at)), probeResult(c),
       c.next_quality_at ? stack(checkTime(c.next_quality_at), c.booked ? '单次预约' : '每天') : '未安排', open(m.model)];
   }) : slice.map(m => {
-    const eligible = ordered(m).filter(t => t.eligible);
+    const eligible = ordered(m).filter(routable);
     const best = eligible[0];
     const count = m.targets.filter(issue).length;
     return [action(m.model, () => showGroup(m.model), 'link model-link'),
       badge(eligible.length + ' / ' + m.targets.length + ' 可用', best ? 'ok' : 'off'),
       best ? best.provider : '—',
       best?.latency_ms != null ? fmt(best.latency_ms) + ' ms' : best ? '待采样' : '—',
-      count ? count + ' 条需检查' : best ? (eligible.length === 1 ? '单一渠道' : m.strategy === 'fastest' ? '速度优先' : '指定顺序') : '待验证',
+      best?.via_responses ? '经 Responses' : count ? count + ' 条需检查' : best ? (eligible.length === 1 ? '单一渠道' : m.strategy === 'fastest' ? '速度优先' : '指定顺序') : '待验证',
       open(m.model)];
   });
   const headers = checks ? ['模型 / 网关', '状态', '编程质检', '可用性', '下次质检', '管理']
@@ -737,7 +738,9 @@ function renderRoutes(data) {
   const note = gateways ? (data.probe_minutes ? '约每 ' + data.probe_minutes + ' 分钟' : '同步时') +
     '从部署服务器直连上游读取模型列表。此处耗时不代表模型生成速度。同步失败会保留最近一次列表。'
     : checks ? '每天 08:00（' + data.check_timezone + '）启动编程质检。一键巡检只测可用性。业务故障立即复核，失败后每 5 小时复测。检测可能收费。'
-      : data.require_coding ? '对话与 Responses 分开验证。只有当前接口通过编程质检才可路由。' +
+      : data.require_coding ? (data.kind.startsWith('chat')
+        ? '优先原生 Chat。标有「经 Responses」的渠道可自动转换对话和工具调用。此页检测针对原生 Chat。'
+        : '对话与 Responses 分开验证。上游接口通过编程质检后才可路由。') +
         (data.monitor_verified ? '通过后默认每天 08:00（' + data.check_timezone + '）质检，首测当天跳过。' : '')
         : data.require_verified ? '仅使用质检通过的对话渠道。' : '未质检渠道也可参与路由。';
   $('#route-note').textContent = note;

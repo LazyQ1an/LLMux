@@ -13,7 +13,7 @@ import { forwardRequest, errorBody, normalizeUsage } from './proxy.js';
 import { Pricing, estimate } from './pricing.js';
 import { upstreamProblem } from './channels.js';
 
-export const VERSION = '0.3.1';
+export const VERSION = '0.3.2';
 const apiHelp = '请使用 OpenAI 兼容接口，Base URL 以 /v1 结尾。GET /v1/models，POST /v1/responses、/v1/chat/completions 或 /v1/embeddings。';
 const endpointPaths = /^\/(?:v1\/){0,2}(models|responses|chat\/completions|embeddings)\/?$/;
 const MAX_BODY = 16 * 1024 * 1024;
@@ -220,12 +220,14 @@ export function createApp({ config, configPath, store }) {
     if (result.aborted || clientAc.signal.aborted) return record(499, false, 'client disconnected');
 
     const linkHeaders = { 'x-llmux-attempts': String(result.attempts) };
+    if (result.bridged) linkHeaders['x-llmux-upstream-api'] = 'responses';
     if (target) {
       const header = value => /^[\x20-\x7e]+$/.test(value) ? value : encodeURIComponent(value);
       linkHeaders['x-llmux-provider'] = header(target.provider);
       linkHeaders['x-llmux-target'] = header(target.key);
     }
     if (result.error) {
+      if (!result.attempts || result.error.status >= 500) linkHeaders['x-should-retry'] = 'false';
       if (result.error.status === 429 && !result.attempts) return sendRaw(res, 429, 'application/json', result.error.body, linkHeaders);
       const { status, body } = result.error;
       sendRaw(res, status, 'application/json', body, linkHeaders);
@@ -260,6 +262,8 @@ export function createApp({ config, configPath, store }) {
       if (!res.write(chunk)) await once(res, 'drain', { signal: clientAc.signal });
     };
     let interrupted = false;
+    let bridgeMismatch = false;
+    let bridgeInputError = false;
     let idle = false;
     let idleTimer;
     const arm = () => {
@@ -278,11 +282,15 @@ export function createApp({ config, configPath, store }) {
         await write(chunk);
         arm();
       }
-    } catch {
+    } catch (error) {
       interrupted = true;
+      bridgeMismatch = Boolean(error.mismatch);
+      bridgeInputError = result.bridged && ['unsupported_parameter', 'invalid_request_error', 'context_length_exceeded', 'invalid_value'].includes(error.apiCode);
+      result.cancel();
     } finally { clearTimeout(idleTimer); }
     const end = tap.finish();
-    if (tap.mismatch) {
+    if (result.bridgeState?.usage) end.usage = normalizeUsage(result.bridgeState.usage);
+    if (tap.mismatch || bridgeMismatch) {
       active.blockMismatch(target);
       res.destroy();
       return record(status, false, 'upstream model mismatch', end.usage);
@@ -291,7 +299,7 @@ export function createApp({ config, configPath, store }) {
     if (interrupted || !end.ok) {
       const reason = idle ? '上游流式响应等待超时' : tap.malformed ? '上游流式响应格式错误' :
         tap.incomplete ? '模型输出未完成，可能已达生成上限' : tap.problem ?? '上游流式响应中断';
-      if (!tap.incomplete && !tap.inputError) active.failure(target.key, reason, result.kind);
+      if (!tap.incomplete && !tap.inputError && !bridgeInputError) active.failure(target.key, reason, result.kind);
       if ((!tap.failed || tap.malformed) && !res.destroyed) {
         const event = { type: 'error', ...jsonError('上游网关状态异常，' + reason + '，请重试。', 'upstream_error', 'stream_interrupted') };
         res.write('\n\ndata: ' + JSON.stringify(event) + '\n\n');
@@ -584,10 +592,14 @@ export function createApp({ config, configPath, store }) {
 
       if (pathname === '/v1/models' && req.method === 'GET') {
         if (!router.modelIds().length) await ready;
+        const kind = url.searchParams.get('kind');
+        if (kind && !['chat', 'responses', 'embeddings'].includes(kind)) {
+          return sendJson(res, 400, jsonError('kind 仅支持 chat、responses 或 embeddings'));
+        }
         const created = Math.floor(startedAt / 1000);
         return sendJson(res, 200, {
           object: 'list',
-          data: router.modelIds().map((id) => ({ id, object: 'model', created, owned_by: 'llmux' })),
+          data: router.clientModels(kind).map((id) => ({ id, object: 'model', created, owned_by: 'llmux' })),
         });
       }
 

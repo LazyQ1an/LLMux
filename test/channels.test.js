@@ -145,8 +145,8 @@ test('ordinary requests sample once and prefer the fastest available target per 
 
 test('strict mode blocks unverified traffic, excludes low scores even on failure, and supports retesting', async t => {
   const { calls, a, b, channel, chat, request, router, store, config } = await setup(t, { require_verified: true });
-  assert.equal((await chat()).status, 503);
-  assert.equal((await request('/v1/responses', { model: 'alpha' })).status, 503);
+  assert.equal((await chat()).status, 400);
+  assert.equal((await request('/v1/responses', { model: 'alpha' })).status, 400);
   assert.equal(calls.length, 0);
   a.wrong = true;
   assert.equal((await channel('a/alpha', 'check')).status, 'blocked');
@@ -260,13 +260,13 @@ test('after correcting an embedding mapping, reset clears only the quarantine', 
   a.reported = 'wrong';
   const embed = () => request('/v1/embeddings', { model: 'alpha-mini' });
   assert.equal((await embed()).status, 502);
-  assert.equal((await embed()).status, 503);
+  assert.equal((await embed()).status, 400);
   await channel('a/alpha-mini', 'disable');
   a.reported = undefined;
   const reset = await channel('a/alpha-mini', 'reset');
   assert.equal(reset.status, 'unknown');
   assert.equal(reset.disabled, true);
-  assert.equal((await embed()).status, 503);
+  assert.equal((await embed()).status, 400);
   await channel('a/alpha-mini', 'enable');
   assert.equal((await embed()).status, 200);
   assert.equal(router.candidates('alpha-mini', 'chat').length, 0);

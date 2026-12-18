@@ -104,7 +104,8 @@ test('missing credentials are skipped and cannot obscure the last upstream failu
   assert.match(error.message, /上游网关状态异常.*HTTP 503/);
   assert.doesNotMatch(error.message, /maintenance/);
   const missing = await post({ model: 'missing' });
-  assert.equal(missing.status, 503);
+  assert.equal(missing.status, 400);
+  assert.equal(missing.headers.get('x-should-retry'), 'false');
   assert.equal(missing.headers.get('x-llmux-attempts'), '0');
   assert.equal((await missing.json()).error.type, 'configuration_error');
   assert.equal(calls.length, 1);
