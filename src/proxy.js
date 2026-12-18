@@ -175,11 +175,15 @@ export async function forwardRequest({ router, model, endpoint, body, stream, cl
   const paused = group.some(t => kind !== 'embeddings' && router.coding.get(t, kind.startsWith('responses') ? 'responses' : 'chat')?.paused);
   const reason = paused ? '上游网关状态异常，模型渠道暂停中，等待复检' :
     group.every(t => !t.providerConfig.api_key) ? '上游尚未配置密钥' : '该接口没有已启用且符合质检要求的渠道';
+  const other = endpoint === '/responses' ? 'chat' : 'responses';
+  const hint = !lastError && kind !== 'embeddings' && router.candidates(model, other).length
+    ? '。该模型可改用 ' + (other === 'responses' ? 'Responses（POST /v1/responses）' : 'Chat Completions（POST /v1/chat/completions）') + '。'
+    : '，请稍后重试或联系管理员。';
   return {
     error: lastError ?? {
       status: 503,
       reason,
-      body: errorBody(reason + '，请稍后重试或联系管理员。', paused ? 'upstream_error' : 'configuration_error',
+      body: errorBody(reason + hint, paused ? 'upstream_error' : 'configuration_error',
         paused ? 'upstream_unavailable' : 'no_eligible_channel'),
     },
     attempts,

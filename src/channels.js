@@ -17,6 +17,7 @@ export function upstreamProblem(error) {
   if (error instanceof SyntaxError) return '上游数据格式错误';
   switch (error?.message) {
     case 'Incomplete response': return '上游响应不完整';
+    case 'No generated text': return '可用性检查未收到有效文本';
     case 'API error': return apiProblem(error.apiCode) ?? '上游返回错误事件';
     case 'Upstream metadata too large': return '上游响应过大';
     case 'Empty catalog': return '返回空列表，已保留上次模型';
@@ -107,6 +108,25 @@ export function matchesModel(target, reported) {
   const canonical = id => Object.hasOwn(aliases, id) ? aliases[id] : id;
   const expected = canonical(target.model);
   return canonical(reported) === expected || canonical(reported.replace(/-\d{4}-\d\d-\d\d$/, '')) === expected;
+}
+
+// A liveness probe exercises the actual model endpoint, with no tools or
+// customer history. Any non-empty generated text is sufficient.
+export async function checkAvailability(target, family, timeout) {
+  const responses = family === 'responses';
+  const input = [{ role: 'user', content: 'Reply OK.' }];
+  const start = performance.now();
+  const data = await upstreamJSON(target.providerConfig, responses ? '/responses' : '/chat/completions', {
+    model: target.model,
+    ...(responses ? { input, stream: true, store: false, max_output_tokens: 128 }
+      : { messages: input, stream: false, max_completion_tokens: 128 }),
+  }, Math.min(timeout, 30000));
+  if (!matchesModel(target, data?.model)) return { error: '返回模型与请求不符', mismatch: true };
+  const text = responses
+    ? data?.output?.find?.(item => item.type === 'message')?.content?.find?.(c => c.type === 'output_text')?.text
+    : data?.choices?.[0]?.message?.content;
+  if (typeof text !== 'string' || !text.trim()) throw new Error('No generated text');
+  return { latency_ms: Math.round(performance.now() - start) };
 }
 
 // No user prompt is sent to the evaluator. Only the aggregate score is stored.

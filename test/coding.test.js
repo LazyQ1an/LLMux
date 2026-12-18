@@ -9,6 +9,7 @@ import { loadConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
 import { createApp } from '../src/server.js';
 import { upstreamProblem } from '../src/channels.js';
+import { morning, nextMorning, scheduleMorning } from '../src/coding.js';
 
 async function local(t, server) {
   const origin = await listen(server);
@@ -72,6 +73,25 @@ function mockTool({ body, url }, res, bad) {
     return res.end('data: ' + JSON.stringify({ type: 'response.completed', response: reply }) + '\n\n');
   }
   res.end(JSON.stringify(reply));
+}
+
+function mockProbe({ body, url }, res, model = body.model) {
+  assert.equal(body.tools, undefined);
+  assert.equal(body.max_output_tokens ?? body.max_completion_tokens, 128);
+  assert.deepEqual(body.input ?? body.messages, [{ role: 'user', content: 'Reply OK.' }]);
+  if (url.endsWith('/responses')) {
+    assert.equal(body.store, false);
+    const response = { model, output: [{ type: 'message', content: [{ type: 'output_text', text: 'OK' }] }] };
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    return res.end('data: ' + JSON.stringify({ type: 'response.completed', response }) + '\n\n');
+  }
+  res.end(JSON.stringify({ model, choices: [{ message: { content: 'OK' } }] }));
+}
+
+async function waitForChecks(app) {
+  const checks = app.router.coding;
+  for (let i = 0; i < 200 && (checks.pending.size || checks.probing.size); i++) await new Promise(r => setTimeout(r, 10));
+  assert.equal(checks.pending.size + checks.probing.size, 0);
 }
 
 test('upstream diagnostics use fixed labels without echoing response data', () => {
@@ -145,7 +165,8 @@ test('each check reports its own request count and retains the last verdict afte
     mockTool(item, res);
   }, { require_coding: true });
   const target = app.router.targets.get('a/model');
-  const check = () => app.router.coding.run(target, 'responses');
+  let day = 0;
+  const check = () => app.router.coding.run(target, 'responses', true, undefined, morning(Date.now(), day++));
   const good = await check();
   assert.equal(good.request_count, 2);
   assert.equal(good.status, 'passed');
@@ -206,13 +227,13 @@ test('coding checks are endpoint-specific, bounded and isolated from customer tr
   assert.equal(router.candidates('agent', 'responses_stream').length, 0);
   await router.coding.run(target, 'responses');
   assert.equal(router.candidates('agent', 'responses_stream').length, 1);
-  const later = Date.now() + 25 * 3600000;
-  await router.coding.sample(later);
+  const later = morning(Date.now(), 1);
+  await router.coding.daily(later);
   assert.equal(requests.length, 4);
   await action('sample_on', 'chat');
   assert.equal(router.coding.snapshot(target, 'responses').sampling, false);
   bad = true;
-  await router.coding.sample(later);
+  await router.coding.daily(later);
   assert.equal(requests.length, 5);
   assert.equal(router.candidates('agent', 'chat').length, 0);
   assert.equal(router.candidates('agent', 'responses').length, 1);
@@ -285,7 +306,7 @@ test('active failures pause only the affected model and family, verify immediate
   let down = true;
   const { app, request, requests } = await gateway(t, (item, res) => {
     if (item.url.startsWith('/a/') && down) return res.writeHead(503).end('private');
-    if (item.body.tools) return mockTool(item, res);
+    if (item.body.max_output_tokens) return mockProbe(item, res);
     res.end('{"model":"model","id":"test"}');
   }, { monitor_verified: true, require_coding: true });
   const router = app.router;
@@ -298,38 +319,202 @@ test('active failures pause only the affected model and family, verify immediate
   assert.equal((await post()).headers.get('x-llmux-provider'), 'b');
   assert.equal(router.candidates('agent', 'responses').length, 1);
   assert.equal(router.candidates('agent', 'chat').length, 2);
-  for (let n = 0; n < 100 && router.coding.pending.size; n++) await new Promise(r => setTimeout(r, 10));
+  await waitForChecks(app);
   assert.equal(requests.length, 3);
   const check = router.coding.snapshot(target, 'responses');
-  assert.equal(check.error, 'HTTP 503');
-  assert.ok(check.next_at >= check.attempted_at + 5 * 3600000);
-  assert.ok(!JSON.stringify(requests.find(r => r.body.tools)).includes('customer'));
+  assert.equal(check.error, undefined);
+  assert.equal(check.availability.error, 'HTTP 503');
+  assert.equal(check.next_probe_at, check.availability.checked_at + 5 * 3600000);
+  assert.ok(!JSON.stringify(requests.find(r => r.body.max_output_tokens)).includes('customer'));
   app.reload();
   const next = app.router;
-  await next.coding.sample(check.next_at - 1);
+  await next.coding.sample(check.next_probe_at - 1);
   assert.equal(requests.length, 3);
   assert.equal(next.candidates('agent', 'responses').length, 1);
   down = false;
-  await next.coding.sample(check.next_at);
-  assert.equal(requests.length, 5);
+  await next.coding.sample(check.next_probe_at);
+  assert.equal(requests.length, 4);
+  assert.ok(requests.every(r => !r.body.tools));
+  assert.equal(next.coding.snapshot(target, 'responses').attempted_at, check.attempted_at);
   assert.equal(next.candidates('agent', 'responses').length, 2);
   assert.equal(next.coding.snapshot(target, 'responses').paused, false);
   assert.equal(next.coding.setSampling(target, 'responses', false), true);
   assert.equal(next.coding.snapshot(target, 'responses').next_at, null);
 });
 
-test('automatic checks are daily for verified targets and skip untested endpoints', async t => {
+test('morning timer fires at 08:00 local time, re-arms and supports cancellation', t => {
+  const start = new Date(2026, 6, 2, 7, 59, 59, 900).getTime();
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: start });
+  const calls = [];
+  const stop = scheduleMorning(async now => calls.push(now));
+  t.mock.timers.tick(99);
+  assert.equal(calls.length, 0);
+  t.mock.timers.tick(1);
+  assert.deepEqual(calls, [start + 100]);
+  t.mock.timers.tick(nextMorning(Date.now()) - Date.now());
+  assert.deepEqual(calls, [start + 100, morning(start, 1)]);
+  stop();
+  t.mock.timers.tick(86400000);
+  assert.equal(calls.length, 2);
+});
+
+test('08:00 check is once per calendar day across reloads, never backfills later or includes untested targets', async t => {
   const { app, requests } = await gateway(t, (item, res) => mockTool(item, res), { monitor_verified: true });
   const { router } = app;
   const target = router.targets.get('a/model');
-  const now = Date.now();
-  router.coding.save(target, 'responses', { status: 'passed', attempted_at: now });
-  await router.coding.sample(now + 86400000 - 1);
-  assert.equal(requests.length, 0);
-  await router.coding.sample(now + 86400000);
+  const alarm = morning(Date.now(), 1);
+  const first = alarm - 1000;
+  await router.coding.run(target, 'responses', false, undefined, first);
+  assert.equal(router.coding.snapshot(target, 'responses', first).next_quality_at, morning(alarm, 1));
+  await router.coding.daily(alarm);
+  await router.coding.daily(morning(alarm, 1) - 1);
+  await router.coding.daily(morning(alarm, 1) + 60000);
   assert.equal(requests.length, 2);
+  const next = morning(alarm, 2);
+  await Promise.all([router.coding.daily(next), router.coding.daily(next + 1)]);
+  assert.equal(requests.length, 4);
   assert.equal(requests[0].url, '/a/responses');
   assert.equal(router.coding.snapshot(target, 'chat').next_at, null);
+  app.reload();
+  await app.router.coding.daily(next + 10000);
+  await app.router.coding.sample(next + 3600000);
+  assert.equal(requests.length, 4);
+  await app.router.coding.daily(morning(next, 1));
+  assert.equal(requests.length, 6);
+});
+
+test('manual and batch probes can repeat without authorizing a new channel or changing the quality schedule', async t => {
+  const { app, request, requests } = await gateway(t, (item, res) => {
+    if (item.body.tools) return mockTool(item, res);
+    mockProbe(item, res);
+  }, { monitor_verified: true, require_coding: true });
+  const key = 'a/model';
+  const target = app.router.targets.get(key);
+  const state = () => app.router.coding.snapshot(target, 'responses');
+  const action = (action, kind = 'responses') => request('/admin/channel', { key, action, kind });
+  const batch = mode => request('/admin/batch', { keys: [key], kind: 'responses_stream', mode });
+  assert.equal((await batch('unknown')).status, 400);
+  assert.equal((await action('availability', 'embeddings')).status, 400);
+  assert.equal((await action('check')).status, 400);
+  assert.equal((await action('availability')).status, 202);
+  await waitForChecks(app);
+  assert.equal(state().availability.status, 'passed');
+  assert.equal(state().first_check, true);
+  assert.equal(state().sampling, false);
+  assert.equal(state().attempted_at, undefined);
+  assert.equal(app.router.eligible(target, 'responses'), false);
+  assert.equal((await action('sample_on')).status, 400);
+  assert.equal((await action('coding')).status, 202);
+  await waitForChecks(app);
+  const first = state();
+  assert.equal(first.availability.status, 'passed');
+  assert.equal(first.first_check, false);
+  assert.equal(first.next_quality_at, morning(Date.now(), 1));
+  const noChat = await request('/v1/chat/completions', { model: 'agent', messages: [] });
+  assert.equal(noChat.status, 503);
+  assert.match((await noChat.json()).error.message, /POST \/v1\/responses/);
+  app.reload();
+  assert.equal((await action('coding', 'responses_stream')).status, 409);
+  assert.equal((await batch('coding')).status, 409);
+  assert.equal((await batch('availability')).status, 202);
+  await waitForBatch(app);
+  assert.equal(app.router.coding.batch.requests, 1);
+  assert.equal(app.router.coding.batch.passed, 1);
+  assert.equal(state().attempted_at, first.attempted_at);
+  assert.equal(state().next_quality_at, first.next_quality_at);
+  assert.equal(requests.length, 4);
+  assert.equal((await action('disable')).status, 200);
+  assert.equal((await action('availability')).status, 409);
+  await app.router.coding.daily(morning(Date.now(), 1));
+  assert.equal(requests.length, 4);
+});
+
+test('failed first check allows a single booking, and successful availability cannot override a failed tool check', async t => {
+  const { app, request, requests } = await gateway(t, (item, res) => {
+    if (item.body.tools) return mockTool(item, res, true);
+    mockProbe(item, res);
+  }, { monitor_verified: true, require_coding: true });
+  const key = 'a/model';
+  const target = app.router.targets.get(key);
+  const action = action => request('/admin/channel', { key, action, kind: 'chat' });
+  const state = () => app.router.coding.snapshot(target, 'chat');
+  assert.equal((await action('book')).status, 409);
+  await app.router.coding.run(target, 'chat');
+  assert.equal(state().status, 'blocked');
+  assert.equal(state().sampling, false);
+  assert.equal((await action('coding')).status, 409);
+  assert.equal((await action('availability')).status, 202);
+  await waitForChecks(app);
+  assert.equal(state().availability.status, 'passed');
+  assert.equal(state().status, 'blocked');
+  assert.equal(app.router.eligible(target, 'chat'), false);
+  assert.equal((await action('sample_on')).status, 400);
+  assert.equal((await action('book')).status, 200);
+  assert.equal(state().next_quality_at, morning(Date.now(), 1));
+  assert.equal((await action('unbook')).status, 200);
+  assert.equal(state().next_quality_at, null);
+  assert.equal((await action('book')).status, 200);
+  app.reload();
+  await app.router.coding.daily(morning(Date.now(), 1));
+  assert.equal(state().next_quality_at, null);
+  await app.router.coding.daily(morning(Date.now(), 2));
+  assert.equal(requests.length, 3);
+});
+
+test('daily jobs check only enabled targets with two concurrent workers and persist claims before sending', async t => {
+  const { app, store, requests } = await gateway(t, (item, res) => {
+    setTimeout(() => mockTool(item, res), 15);
+  }, { monitor_verified: true });
+  const { router } = app;
+  const alarm = morning(Date.now(), 1);
+  for (const target of router.targets.values()) {
+    for (const family of ['chat', 'responses']) router.coding.save(target, family, { status: 'passed' });
+  }
+  const job = router.coding.daily(alarm);
+  assert.equal(router.coding.pending.size, 2);
+  assert.equal(router.coding.dailyQueue.size, 2);
+  assert.throws(() => app.reload(), /检测/);
+  const saved = JSON.parse(store.getMeta('coding:' + router.sources.get('a').id));
+  assert.equal(saved.length, 2);
+  assert.ok(saved.every(([, v]) => v.attempted_at === alarm && v.in_progress));
+  await job;
+  assert.equal(requests.length, 8);
+  assert.equal(router.coding.dailyQueue.size, 0);
+  assert.equal(router.coding.dailyRunning, false);
+  store.setMeta('coding:' + router.sources.get('a').id, JSON.stringify(saved));
+  app.reload();
+  await app.router.coding.daily(alarm + 1000);
+  assert.equal(requests.length, 8);
+  assert.match(app.router.coding.get(router.targets.get('a/model'), 'chat').error, /重启/);
+});
+
+test('probe distinguishes empty output, API errors and model mismatch without disclosing the upstream body', async t => {
+  let mode = 'empty';
+  const { app, request } = await gateway(t, (item, res) => {
+    if (mode === 'empty') return res.end('{"model":"model","choices":[]}');
+    if (mode === 'denied') return res.writeHead(403).end('private');
+    mockProbe(item, res, mode);
+  }, { monitor_verified: true, require_coding: true });
+  const { router } = app;
+  const target = router.targets.get('a/model');
+  const checked = Date.now();
+  router.coding.save(target, 'chat', { status: 'passed', attempted_at: checked });
+  const probe = () => router.coding.probe(target, 'chat');
+  assert.match((await probe()).error, /有效文本/);
+  assert.equal(router.eligible(target, 'chat'), false);
+  mode = 'denied';
+  assert.equal((await probe()).error, 'HTTP 403');
+  assert.doesNotMatch(await (await request('/admin/models')).text(), /private/);
+  mode = 'model';
+  await probe();
+  assert.equal(router.eligible(target, 'chat'), true);
+  assert.equal(router.coding.get(target, 'chat').attempted_at, checked);
+  mode = 'different';
+  assert.equal((await probe()).mismatch, true);
+  assert.equal(router.quality(target).status, 'blocked');
+  assert.equal((await request('/admin/channel', { key: 'a/model', action: 'reset' })).status, 200);
+  assert.equal((await request('/admin/channel', { key: 'a/model', action: 'coding' })).status, 409);
+  assert.equal(router.coding.snapshot(target, 'chat').first_check, false);
 });
 
 test('resetting a model mismatch invalidates previous coding passes and never revives old checks', async t => {
@@ -351,11 +536,27 @@ test('resetting a model mismatch invalidates previous coding passes and never re
   assert.equal(requests.length, 0);
 });
 
-test('the dedicated API listener never accepts an admin key or serves the panel', async t => {
-  const { app, store } = await gateway(t, () => {});
+test('the API listener explains the base path, normalizes public paths and never accepts an admin key or serves the panel', async t => {
+  const { app, store, requests } = await gateway(t, (_, res) => res.end('{"model":"model","id":"test"}'));
   const base = await local(t, http.createServer(app.apiHandler));
   const call = (path, key) => fetch(base + path, { headers: { authorization: 'Bearer ' + key } });
-  for (const path of ['/', '/admin/models', '/health', '/ui/app.js']) assert.equal((await call(path, 'demo')).status, 404);
-  assert.equal((await call('/v1/models', 'demo')).status, 401);
-  assert.equal((await call('/v1/models', store.createKey('client').key)).status, 200);
+  for (const path of ['/admin/models', '/health', '/ui/app.js']) assert.equal((await call(path, 'demo')).status, 404);
+  for (const path of ['/', '/v1', '/v1/']) {
+    const help = await (await call(path, 'demo')).json();
+    assert.equal(help.base_path, '/v1');
+    assert.match(help.message, /POST \/v1\/responses/);
+  }
+  const key = store.createKey('client').key;
+  for (const path of ['/v1/models', '/models', '/v1/v1/models/']) {
+    assert.equal((await call(path, 'demo')).status, 401);
+    assert.equal((await call(path, key)).status, 200);
+  }
+  for (const path of ['/responses', '/v1/v1/responses/', '/v1/responses']) {
+    const res = await fetch(base + path, { method: 'POST', headers: { authorization: 'Bearer ' + key },
+      body: JSON.stringify({ model: 'agent', input: 'test' }) });
+    assert.equal(res.status, 200);
+    await res.text();
+  }
+  assert.equal(requests.length, 3);
+  for (const request of requests) assert.match(request.url, /^\/[ab]\/responses$/);
 });

@@ -1,6 +1,38 @@
-import { checkCoding, upstreamProblem } from './channels.js';
+import { checkAvailability, checkCoding, upstreamProblem } from './channels.js';
 
-const DAY = 24 * 3600000;
+// The service timezone controls both the daily quality window and key budgets.
+export function morning(now = Date.now(), days = 0) {
+  const date = new Date(now);
+  return new Date(date.getFullYear(), date.getMonth(), date.getDate() + days, 8).getTime();
+}
+
+export function nextMorning(now = Date.now(), attempted = 0) {
+  const today = morning(now);
+  const midnight = new Date(now).setHours(0, 0, 0, 0);
+  return now < today && attempted < midnight ? today : morning(now, 1);
+}
+
+// Recalculate the next local 08:00 each day, including after a DST change.
+// A startup within that minute may finish the batch. Never backfill at noon.
+export function scheduleMorning(run) {
+  let timer;
+  function arm() {
+    const now = Date.now();
+    timer = setTimeout(tick, nextMorning(now) - now).unref();
+  }
+  function tick() {
+    arm();
+    const now = Date.now();
+    if (now >= morning(now) && now < morning(now) + 60000) {
+      run(now).catch(() => console.error('Morning quality batch failed'));
+    }
+  }
+  const now = Date.now();
+  if (now >= morning(now) && now < morning(now) + 60000) timer = setTimeout(tick, 0).unref();
+  else arm();
+  return () => clearTimeout(timer);
+}
+
 const RETRY = 5 * 3600000;
 export const familyOf = kind => kind?.startsWith('responses') ? 'responses' : 'chat';
 const channel = (target, family) => family + ':' + target.provider + '/' + target.model;
@@ -10,11 +42,22 @@ export class CodingChecks {
     this.router = router;
     this.results = new Map();
     this.pending = new Set();
+    this.probing = new Map();
+    this.dailyQueue = new Set();
+    this.dailyRunning = false;
     this.batch = null;
     this.queued = new Set();
     for (const [name, source] of router.sources) {
       const saved = router.store?.getMeta('coding:' + source.id);
-      this.results.set(name, new Map(JSON.parse(saved ?? '[]')));
+      const entries = new Map(JSON.parse(saved ?? '[]'));
+      for (const item of entries.values()) {
+        if (item.in_progress) {
+          delete item.in_progress;
+          item.error = '服务重启，质检未完成';
+          item.request_count = 0;
+        }
+      }
+      this.results.set(name, entries);
     }
   }
 
@@ -34,9 +77,10 @@ export class CodingChecks {
     const entries = this.results.get(target.provider);
     for (const family of ['chat', 'responses']) {
       const key = channel(target, family);
-      // Respect an explicit opt-out after a new verification.
-      if (entries.get(key)?.opt_in === false) entries.set(key, { opt_in: false });
-      else entries.delete(key);
+      // A reset cannot be used to re-run today's paid test.
+      const old = entries.get(key);
+      if (old) entries.set(key, { last_attempt: old.attempted_at ?? old.checked_at ?? old.last_attempt,
+        opt_in: old.opt_in === false ? false : undefined });
     }
     const source = this.router.sources.get(target.provider);
     this.router.store?.setMeta('coding:' + source.id, JSON.stringify([...entries]));
@@ -46,11 +90,23 @@ export class CodingChecks {
     return item?.opt_in ?? (item?.sampling || (this.router.config.monitor_verified && item?.status === 'passed'));
   }
 
+  firstCheck(target, family) {
+    const item = this.get(target, family);
+    return !item?.status && !item?.attempted_at && !item?.checked_at && !item?.last_attempt && !item?.error;
+  }
+
+  book(target, family, booked) {
+    const item = this.get(target, family);
+    if (!item || this.enabled(item) || this.firstCheck(target, family)) return false;
+    this.save(target, family, { ...item, booked });
+    return true;
+  }
+
   // A batch only runs the exact keys confirmed by the operator. It never
   // expands a search again after the catalog or credentials have changed.
-  async runBatch(keys, family) {
+  async runBatch(keys, family, mode = 'coding') {
     const id = Date.now().toString(36);
-    const job = this.batch = { id, family, total: keys.length, completed: 0, passed: 0, failed: 0,
+    const job = this.batch = { id, family, mode, total: keys.length, completed: 0, passed: 0, failed: 0,
       skipped: 0, requests: 0, running: true, stopping: false, errors: [] };
     for (const key of keys) this.queued.add(family + ':' + key);
     const queue = [...keys];
@@ -59,14 +115,20 @@ export class CodingChecks {
         const key = queue.shift();
         const slot = family + ':' + key;
         const target = this.router.targets.get(key);
-        if (!this.queued.delete(slot) || !target || this.pending.has(slot) || this.router.quality(target).disabled ||
+        if (!this.queued.delete(slot) || !target || this.busy(slot) || (mode === 'coding' && !this.firstCheck(target, family)) ||
+            this.router.quality(target).disabled ||
             this.router.quality(target).status === 'blocked' || !this.router.config.providers[target.provider].api_key) {
           job.skipped++;
           continue;
         }
         let result;
-        try { result = await this.run(target, family, false, () => job.requests++); }
-        catch { result = { error: '质检结果保存失败' }; }
+        try {
+          const count = () => job.requests++;
+          result = mode === 'availability'
+            ? await this.probe(target, family, count)
+            : await this.run(target, family, false, count);
+        }
+        catch { result = { error: '检测结果保存失败' }; }
         job.completed++;
         if (result?.status === 'passed' && !result.error) job.passed++;
         else {
@@ -84,19 +146,29 @@ export class CodingChecks {
     return job;
   }
 
-  snapshot(target, family) {
+  busy(key) {
+    return this.pending.has(key) || this.probing.has(key) || this.dailyQueue.has(key);
+  }
+
+  snapshot(target, family, now = Date.now()) {
     const item = this.get(target, family);
     const sampling = Boolean(this.enabled(item));
     const quality = this.router.quality(target);
-    const next_at = sampling && !quality.disabled && quality.status !== 'blocked'
-      ? item.retry_at ?? (item.attempted_at ?? item.checked_at ?? 0) + DAY : null;
-    return { ...item, sampling, next_at, queued: this.queued.has(channel(target, family)), checking: this.pending.has(channel(target, family)) };
+    const key = channel(target, family);
+    const active = !quality.disabled && quality.status !== 'blocked' && !!this.router.config.providers[target.provider].api_key;
+    const next_quality_at = active && (sampling || item?.booked)
+      ? nextMorning(now, item?.attempted_at ?? item?.checked_at ?? item?.last_attempt) : null;
+    const next_probe_at = active && sampling && item?.paused && item.status === 'passed' ? item.retry_at ?? null : null;
+    const next_at = next_probe_at && next_quality_at ? Math.min(next_probe_at, next_quality_at) : next_probe_at ?? next_quality_at;
+    return { ...item, sampling, next_at, next_quality_at, next_probe_at, first_check: this.firstCheck(target, family),
+      queued: this.queued.has(key) || this.dailyQueue.has(key), probing: this.probing.has(key),
+      checking: this.pending.has(key) || this.probing.has(key) };
   }
 
   setSampling(target, family, enabled) {
     const current = this.get(target, family);
     if (!current || (enabled && current.status !== 'passed' && !current.paused)) return false;
-    this.save(target, family, { ...current, opt_in: enabled, sampling: enabled });
+    this.save(target, family, { ...current, opt_in: enabled, sampling: enabled, booked: false });
     return true;
   }
 
@@ -108,18 +180,64 @@ export class CodingChecks {
     if (quality.disabled || quality.status === 'blocked') return;
     this.queued.delete(channel(target, family));
     this.save(target, family, { ...item, paused: true, incident: reason, retry_at: Date.now(), sampling: true });
-    this.run(target, family, true).catch(() => console.error('Recovery check failed'));
+    this.probe(target, family).catch(() => console.error('Recovery check failed'));
   }
 
-  async run(target, family, scheduled = false, onRequest) {
+  // A short probe can restore transport health, never a failed quality verdict.
+  async probe(target, family, onRequest) {
     const key = channel(target, family);
     const router = this.router;
     const providerConfig = router.config.providers[target.provider];
-    if (router.retired || this.pending.has(key) || !providerConfig.api_key) return;
+    const quality = router.quality(target);
+    if (router.retired || this.busy(key) || quality.disabled || quality.status === 'blocked' || !providerConfig.api_key) return;
+    let finish;
+    this.probing.set(key, new Promise(resolve => { finish = resolve; }));
+    try {
+      let result;
+      try {
+        onRequest?.();
+        result = await checkAvailability({ ...target, providerConfig }, family,
+          target.timeout_ms ?? providerConfig.timeout_ms ?? router.config.timeout_ms);
+      } catch (error) {
+        result = { error: upstreamProblem(error) };
+      }
+      if (router.retired) return;
+      const item = this.get(target, family) ?? {};
+      const now = Date.now();
+      const availability = { ...result, checked_at: now, status: result.error ? 'failed' : 'passed' };
+      const patch = { ...item, availability };
+      if (result.mismatch) router.blockMismatch(target);
+      if (item.status === 'passed') {
+        if (!result.error) {
+          Object.assign(patch, { paused: false, retry_at: null, incident: null });
+          router.recovered(target);
+        } else if (this.enabled(item)) {
+          Object.assign(patch, { paused: true, retry_at: now + RETRY, incident: result.error });
+        }
+      }
+      this.save(target, family, patch);
+      return availability;
+    } finally {
+      this.probing.delete(key);
+      finish();
+    }
+  }
+
+  async run(target, family, scheduled = false, onRequest, started = Date.now()) {
+    const key = channel(target, family);
+    const router = this.router;
+    const providerConfig = router.config.providers[target.provider];
+    const last = this.get(target, family);
+    const quality = router.quality(target);
+    if (router.retired || this.busy(key) || !providerConfig.api_key || quality.disabled || quality.status === 'blocked' ||
+        (!scheduled && !this.firstCheck(target, family))) return;
+    if ((last?.attempted_at ?? last?.checked_at ?? last?.last_attempt ?? 0) >= new Date(started).setHours(0, 0, 0, 0)) return;
     this.pending.add(key);
-    const started = Date.now();
     const attempt = { request_count: 0 };
     try {
+      // Claim the local calendar day before the first upstream call. A restart
+      // during a check must not charge a second attempt for the same day.
+      this.save(target, family, { ...last, attempted_at: started, booked: false, in_progress: true });
       let outcome;
       try {
         outcome = await checkCoding({ ...target, providerConfig }, family,
@@ -135,8 +253,9 @@ export class CodingChecks {
       if (outcome.mismatch) router.blockMismatch(target);
       if (passed && previous?.paused) router.recovered(target);
       return this.save(target, family, {
-        ...outcome, ...attempt, sampling, opt_in: previous?.opt_in, scheduled, attempted_at: started,
-        paused, retry_at: paused ? Date.now() + RETRY : null,
+        ...outcome, ...attempt, sampling, opt_in: previous?.opt_in, scheduled, attempted_at: started, in_progress: undefined,
+        availability: previous?.availability,
+        paused, retry_at: paused && outcome.status === 'passed' ? Date.now() + RETRY : null,
         incident: paused ? previous?.incident : null,
       });
     } finally {
@@ -144,18 +263,63 @@ export class CodingChecks {
     }
   }
 
-  async sample(now = Date.now()) {
+  async daily(now = Date.now()) {
     const { targets, config } = this.router;
-    if (this.batch?.running || this.pending.size || this.router.retired) return;
-    let oldest;
-    for (const t of targets.values()) {
+    const alarm = morning(now);
+    if (this.router.retired || now < alarm || now >= alarm + 60000 || this.dailyRunning) return;
+    const midnight = new Date(now).setHours(0, 0, 0, 0);
+    const queue = [];
+    for (const [key, t] of targets) {
       if (!config.providers[t.provider].api_key) continue;
       for (const family of ['chat', 'responses']) {
-        const item = this.snapshot(t, family);
-        if (item.next_at == null || now < item.next_at) continue;
-        if (!oldest || item.next_at < oldest.time) oldest = { t, family, time: item.next_at };
+        const item = this.snapshot(t, family, now);
+        if (!item.next_quality_at || (item.attempted_at ?? item.checked_at ?? item.last_attempt ?? 0) >= midnight) continue;
+        const slot = channel(t, family);
+        this.dailyQueue.add(slot);
+        queue.push({ key, family, slot });
       }
     }
-    if (oldest) return this.run(oldest.t, oldest.family, true);
+    this.dailyRunning = true;
+    const worker = async () => {
+      while (queue.length && !this.router.retired) {
+        const { key, family, slot } = queue.shift();
+        if (this.probing.has(slot)) await this.probing.get(slot);
+        const t = this.router.targets.get(key);
+        this.dailyQueue.delete(slot);
+        if (!t || this.router.retired) continue;
+        const started = Math.max(now, Date.now());
+        if (new Date(started).setHours(0, 0, 0, 0) !== midnight) break;
+        const current = this.snapshot(t, family, started);
+        if (!current.next_quality_at || (current.attempted_at ?? 0) >= midnight) continue;
+        try { await this.run(t, family, true, undefined, started); }
+        catch { console.error('Scheduled quality check failed'); }
+      }
+    };
+    try { await Promise.all([worker(), worker()]); }
+    finally { this.dailyRunning = false; this.dailyQueue.clear(); }
+  }
+
+  async sample(now = Date.now()) {
+    if (this.router.retired || this.recovering) return;
+    const queue = [];
+    for (const target of this.router.targets.values()) {
+      for (const family of ['chat', 'responses']) {
+        const item = this.get(target, family);
+        if (!item?.paused || !item.retry_at || now < item.retry_at) continue;
+        const state = this.snapshot(target, family, now);
+        if (state.next_probe_at && !state.queued && !state.checking) queue.push({ target, family });
+      }
+    }
+    if (!queue.length) return;
+    this.recovering = true;
+    const worker = async () => {
+      while (queue.length && !this.router.retired) {
+        const { target, family } = queue.shift();
+        const state = this.snapshot(target, family);
+        if (state.next_probe_at && state.next_probe_at <= now && !state.queued) await this.probe(target, family);
+      }
+    };
+    try { await Promise.all([worker(), worker()]); }
+    finally { this.recovering = false; }
   }
 }

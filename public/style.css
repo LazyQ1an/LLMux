@@ -273,8 +273,10 @@ dialog .actions { margin-top: 24px; }
 #batch-status summary { cursor: pointer; }
 #batch-status details p { margin-top: 8px; color: var(--muted); overflow-wrap: anywhere; }
 @media (max-width: 520px) {
-  #batch-start { padding-inline: 10px; font-size: 12px; }
-  #batch-start .icon { display: none; }
+  #batch-start, #batch-first { padding-inline: 10px; font-size: 12px; }
+  .view-head:has(#batch-first:not([hidden])) :is(#batch-first, #batch-start) { order: 1; flex: 1 1 44%; }
+  .view-head:has(#batch-first:not([hidden])) #refresh { margin-left: auto; }
+  #batch-start .icon, #batch-first .icon { display: none; }
   #batch-status, #confirm-box { padding: 18px; }
   .batch-head button { flex-shrink: 0; padding-inline: 10px; }
 }
@@ -439,7 +441,7 @@ dialog .actions { margin-top: 24px; }
 .channel .card-head { border-bottom: 1px solid var(--line); }
 .channel .card-head > .stack { font-size: 16px; font-weight: 600; }
 .channel .card-head small { font-weight: 400; }
-.channel-grid { display: grid; grid-template-columns: 1fr 1.6fr 1fr; padding: 20px 22px; gap: 18px; }
+.channel-grid { display: grid; grid-template-columns: .9fr 1.5fr 1.2fr 1fr; padding: 20px 22px; gap: 18px; }
 .channel-grid > .stack { align-content: start; gap: 7px; font-size: 12px; color: var(--muted); }
 .channel-grid > .stack > small { font-size: 14px; color: var(--ink); }
 .channel-foot { justify-content: space-between; border-top: 1px solid var(--line); padding: 13px 22px; flex-wrap: wrap; }
@@ -452,6 +454,9 @@ dialog .actions { margin-top: 24px; }
 #key-limits label { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; font-size: 13px; }
 #key-limits input { width: 52%; border: 1px solid var(--input); padding: 8px 10px; border-radius: 9px; background: var(--soft); }
 #key-limits small { display: block; line-height: 1.6; }
+@media (min-width: 681px) and (max-width: 980px) {
+  .channel-grid { grid-template-columns: 1fr 1fr; }
+}
 @media (max-width: 680px) {
   .route-tabs { gap: 20px; }
   .route-tabs button { font-size: 13px; padding-inline: 0; }

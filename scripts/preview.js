@@ -68,9 +68,23 @@ app.router.coding.run = async (target, family, scheduled, onRequest) => {
   }
   app.router.coding.pending.delete(key);
   return app.router.coding.save(target, family, {
+    ...app.router.coding.get(target, family),
     status: 'passed', checked_at: Date.now(), attempted_at: Date.now(), reason: '模拟编程质检通过', request_count: 2,
   });
 };
+app.router.coding.probe = async (target, family, onRequest) => {
+  const checks = app.router.coding;
+  const key = family + ':' + target.provider + '/' + target.model;
+  const delay = new Promise(resolve => setTimeout(resolve, 600));
+  checks.probing.set(key, delay);
+  onRequest?.();
+  await delay;
+  checks.probing.delete(key);
+  const availability = { status: 'passed', checked_at: Date.now(), latency_ms: 600 };
+  checks.save(target, family, { ...checks.get(target, family), availability });
+  return availability;
+};
+app.router.coding.daily = async () => {};
 app.router.coding.sample = async () => {};
 await app.router.sync();
 app.router.check = async t => app.router.setQuality(t, {

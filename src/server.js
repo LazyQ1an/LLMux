@@ -6,14 +6,16 @@ import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.js';
 import { Router } from './router.js';
-import { familyOf } from './coding.js';
+import { familyOf, scheduleMorning } from './coding.js';
 import { withProviderKeys, saveProviderKey } from './provider-keys.js';
 import { forwardRequest, errorBody, normalizeUsage } from './proxy.js';
 
 import { Pricing, estimate } from './pricing.js';
 import { upstreamProblem } from './channels.js';
 
-export const VERSION = '0.3.0';
+export const VERSION = '0.3.1';
+const apiHelp = '请使用 OpenAI 兼容接口，Base URL 以 /v1 结尾。GET /v1/models，POST /v1/responses、/v1/chat/completions 或 /v1/embeddings。';
+const endpointPaths = /^\/(?:v1\/){0,2}(models|responses|chat\/completions|embeddings)\/?$/;
 const MAX_BODY = 16 * 1024 * 1024;
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const STATIC_ROUTES = {
@@ -123,8 +125,13 @@ export function createApp({ config, configPath, store }) {
   const refreshPrices = () => pricing.refresh(cfg).catch(() => console.error('Price refresh failed'));
   refreshPrices();
 
+  function checking() {
+    const c = router.coding;
+    return c.batch?.running || c.dailyRunning || c.pending.size || c.probing.size;
+  }
+
   function reload() {
-    if (router.coding.batch?.running) throw new Error('请先等待或停止一键巡检');
+    if (checking()) throw new Error('请等待当前检测结束');
     const next = withProviderKeys(loadConfig(configPath));
     if (next.db !== cfg.db) {
       throw new Error(`db path cannot change on reload (configured: ${next.db})`);
@@ -350,7 +357,8 @@ export function createApp({ config, configPath, store }) {
           ({ ...t, price: pricing.rate(t.upstream_model) })) })),
         providers: router.providers(), require_verified: cfg.require_verified, monitor_verified: cfg.monitor_verified,
         probe_minutes: cfg.probe_minutes, pricing: pricing.info(), api_base: cfg.api_base, batch: router.coding.batch,
-        require_coding: cfg.require_coding, kind,
+        require_coding: cfg.require_coding, kind, check_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        daily_running: Boolean(router.coding.dailyRunning),
       });
     }
     if (method === 'POST' && pathname === '/admin/provider-key' && configPath) {
@@ -362,7 +370,7 @@ export function createApp({ config, configPath, store }) {
         return sendJson(res, 400, jsonError('请确认网关名称和密钥格式。配置文件中的密钥需在服务器修改。'));
       }
       try {
-        if (router.coding.batch?.running) return sendJson(res, 409, jsonError('请先等待或停止一键巡检'));
+        if (checking()) return sendJson(res, 409, jsonError('请等待当前检测结束'));
         saveProviderKey(cfg, provider, key);
         reload();
         await ready;
@@ -378,20 +386,25 @@ export function createApp({ config, configPath, store }) {
     if (method === 'POST' && pathname === '/admin/batch') {
       const parsed = await readJson(req);
       if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
-      const { keys, kind, stop } = parsed.value ?? {};
+      const { keys, kind, stop, mode = 'coding' } = parsed.value ?? {};
       const checks = router.coding;
       if (stop) {
         if (checks.batch?.id !== stop || !checks.batch.running) return sendJson(res, 409, jsonError('巡检已结束或任务已变化，请刷新'));
         checks.batch.stopping = true;
         return sendJson(res, 200, checks.batch);
       }
-      if (checks.batch?.running || checks.pending.size) return sendJson(res, 409, jsonError('当前有质检任务运行中'));
+      if (checking()) return sendJson(res, 409, jsonError('当前有检测任务运行中'));
+      if (!['coding', 'availability'].includes(mode)) return sendJson(res, 400, jsonError('无效的检测类型'));
       if (!['chat', 'chat_stream', 'responses', 'responses_stream'].includes(kind) ||
           !Array.isArray(keys) || keys.length < 1 || keys.length > 1000 || new Set(keys).size !== keys.length ||
           keys.some(key => typeof key !== 'string' || !router.targets.has(key))) {
         return sendJson(res, 400, jsonError('请选择 1 至 1000 条不同的有效渠道'));
       }
-      checks.runBatch(keys, familyOf(kind)).catch(() => console.error('Batch check failed'));
+      const family = familyOf(kind);
+      if (mode === 'coding' && !keys.some(k => checks.firstCheck(router.targets.get(k), family))) {
+        return sendJson(res, 409, jsonError('仅新渠道可以手动首测，编程复检每天 08:00 启动'));
+      }
+      checks.runBatch(keys, family, mode).catch(() => console.error('Batch check failed'));
       return sendJson(res, 202, checks.batch);
     }
     if (method === 'POST' && pathname === '/admin/channel') {
@@ -400,19 +413,36 @@ export function createApp({ config, configPath, store }) {
       const { key, action } = parsed.value ?? {};
       const target = router.targets.get(key);
       if (!target) return sendJson(res, 404, jsonError('unknown target'));
-      if (['coding', 'sample_on', 'sample_off'].includes(action)) {
+      if (['coding', 'availability', 'sample_on', 'sample_off', 'book', 'unbook'].includes(action)) {
         const kind = parsed.value.kind ?? 'chat';
         if (!['chat', 'chat_stream', 'responses', 'responses_stream'].includes(kind)) {
           return sendJson(res, 400, jsonError('请选择对话或 Responses 接口'));
         }
         const family = familyOf(kind);
-        if (action === 'coding') {
-          if (router.coding.batch?.running || router.coding.snapshot(target, family).checking) {
-            return sendJson(res, 409, jsonError('正在执行质检，请勿重复发起'));
-          }
+        const checks = router.coding;
+        const state = checks.snapshot(target, family);
+        if (!['sample_off', 'unbook'].includes(action)) {
           if (!cfg.providers[target.provider].api_key) return sendJson(res, 400, jsonError('缺少上游密钥'));
-          router.coding.run(target, family).catch(() => console.error('Coding check failed'));
+          const q = router.quality(target);
+          if (q.disabled || q.status === 'blocked') return sendJson(res, 409, jsonError('渠道已停用或隔离，请先核实并恢复'));
+        }
+        if (action === 'coding' || action === 'availability') {
+          if (checks.batch?.running || state.checking || state.queued) {
+            return sendJson(res, 409, jsonError('正在检测或排队，请勿重复发起'));
+          }
+          if (action === 'coding' && !state.first_check) {
+            return sendJson(res, 409, jsonError('已首测，请等待 08:00 编程复检。可用性可随时检测'));
+          }
+          const task = action === 'coding' ? checks.run(target, family) : checks.probe(target, family);
+          task.catch(() => console.error('Channel check failed'));
           return sendJson(res, 202, { checking: true });
+        }
+        if (action === 'book' || action === 'unbook') {
+          const booked = action === 'book';
+          if (state.checking || !checks.book(target, family, booked)) {
+            return sendJson(res, 409, jsonError('仅已首测且未开启巡检的空闲渠道可预约'));
+          }
+          return sendJson(res, 200, { booked, next_quality_at: checks.snapshot(target, family).next_quality_at });
         }
         const enabled = action === 'sample_on';
         if (!router.coding.setSampling(target, family, enabled)) {
@@ -421,6 +451,7 @@ export function createApp({ config, configPath, store }) {
         return sendJson(res, 200, { sampling: enabled });
       }
       if (action === 'check') {
+        if (cfg.require_coding) return sendJson(res, 400, jsonError('编程模式仅支持编程首测和每日复检'));
         try {
           return sendJson(res, 200, await router.check(target));
         } catch (e) {
@@ -432,7 +463,7 @@ export function createApp({ config, configPath, store }) {
       }
       if (action === 'reset' && router.quality(target).status === 'blocked') {
         if (['chat', 'responses'].some(f => router.coding.snapshot(target, f).checking)) {
-          return sendJson(res, 409, jsonError('请等待正在进行的编程质检结束'));
+          return sendJson(res, 409, jsonError('请等待正在进行的检测结束'));
         }
         router.coding.reset(target);
         return sendJson(res, 200, router.setQuality(target, { status: 'unknown' }));
@@ -497,8 +528,16 @@ export function createApp({ config, configPath, store }) {
     res.setHeader('content-security-policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     const url = URL.parse(req.url, 'http://localhost');
     if (!url) return sendJson(res, 400, jsonError('invalid request URL'));
+    // Some clients append /v1 themselves. Only normalize the four public
+    // endpoints, before authentication. Never redirect a POST or alias admin.
+    const match = endpointPaths.exec(url.pathname);
+    if (match && (apiOnly || url.pathname.startsWith('/v1/'))) url.pathname = '/v1/' + match[1];
     const { pathname } = url;
-    if (apiOnly && !pathname.startsWith('/v1/')) return sendJson(res, 404, jsonError('not found'));
+    if ((apiOnly && pathname === '/') || pathname === '/v1' || pathname === '/v1/') {
+      if (req.method === 'GET') return sendJson(res, 200, { base_path: '/v1', message: apiHelp });
+      return sendJson(res, 404, jsonError(apiHelp, 'invalid_request_error', 'not_found'));
+    }
+    if (apiOnly && !pathname.startsWith('/v1/')) return sendJson(res, 404, jsonError(apiHelp, 'invalid_request_error', 'not_found'));
 
     if (req.method === 'GET' && Object.hasOwn(STATIC_ROUTES, pathname)) {
       const [file, type] = STATIC_ROUTES[pathname];
@@ -556,7 +595,7 @@ export function createApp({ config, configPath, store }) {
         return handleInference(req, res, url, keyInfo);
       }
 
-      return sendJson(res, 404, jsonError(`unknown endpoint ${req.method} ${pathname}`, 'invalid_request_error', 'not_found'));
+      return sendJson(res, 404, jsonError('请求方法或路径不受支持。' + apiHelp, 'invalid_request_error', 'not_found'));
     }
 
     return sendJson(res, 404, jsonError('not found', 'invalid_request_error', 'not_found'));
@@ -570,12 +609,17 @@ export function createApp({ config, configPath, store }) {
     });
   };
   const server = http.createServer(serve(false));
+  const stopMorning = scheduleMorning(async now => {
+    if (!router.modelIds().length) await ready;
+    await router.coding.daily(now);
+  });
   const sampling = setInterval(() => {
     if (cfg.probe_minutes && cfg.auto_discover) router.sync(true).catch(() => console.error('Probe failed'));
     refreshPrices();
     router.coding.sample().catch(() => console.error('Scheduled check failed'));
   }, 60_000).unref();
   server.once('close', () => {
+    stopMorning();
     clearInterval(sampling);
     router.retired = true;
   });
