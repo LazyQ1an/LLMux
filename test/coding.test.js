@@ -8,7 +8,7 @@ import { listen } from './support/loopback.js';
 import { loadConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
 import { createApp } from '../src/server.js';
-import { upstreamProblem } from '../src/channels.js';
+import { failedBeforeSend, upstreamProblem } from '../src/channels.js';
 import { morning, nextMorning, scheduleMorning } from '../src/coding.js';
 
 async function local(t, server) {
@@ -100,6 +100,21 @@ test('upstream diagnostics use fixed labels without echoing response data', () =
   assert.equal(upstreamProblem(new SyntaxError('private payload')), '上游数据格式错误');
   assert.equal(upstreamProblem(new Error('HTTP 403 private payload')), '上游请求失败');
   assert.equal(upstreamProblem({ cause: { code: 'CERT_HAS_EXPIRED' } }), '上游 TLS 证书不在有效期内');
+});
+
+test('only proven connection failures can consume the unsent probe or reconnect a POST', () => {
+  const connect = { code: 'ETIMEDOUT', syscall: 'connect' };
+  const read = { code: 'ETIMEDOUT', syscall: 'read' };
+  const dns = { code: 'EAI_AGAIN', syscall: 'getaddrinfo' };
+  for (const cause of [connect, dns, { code: 'UND_ERR_CONNECT_TIMEOUT' },
+    { errors: [connect, { code: 'ENETUNREACH', syscall: 'connect' }] }]) {
+    assert.equal(failedBeforeSend({ cause }), true);
+  }
+  for (const cause of [read, undefined, { code: 'ETIMEDOUT' }, { code: 'UND_ERR_HEADERS_TIMEOUT' },
+    { code: 'ECONNRESET' }, { errors: [connect, read] }, { errors: [] }]) {
+    assert.equal(failedBeforeSend({ cause }), false);
+  }
+  assert.equal(upstreamProblem({ cause: read }), '等待上游响应超时');
 });
 
 async function waitForBatch(app) {
@@ -554,6 +569,126 @@ const successEvent = (output, model = 'model') => ({
 });
 const reply = text => ({ type: 'message', content: [{ type: 'output_text', text }] });
 const hello = { model: 'agent', messages: [{ role: 'user', content: 'hi' }] };
+
+function interceptConnections(t, fail) {
+  const original = globalThis.fetch;
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const path = new URL(url).pathname;
+    if (/^\/[ab]\/responses$/.test(path)) {
+      seen.push(path);
+      const cause = fail(path, seen.length);
+      if (cause) throw new TypeError('fetch failed', { cause });
+    }
+    return original(url, init);
+  });
+  return seen;
+}
+
+test('Chat switches immediately, then reconnects the last route once before sending the prompt', async t => {
+  const { app, request, requests } = await gateway(t, (_, res) => bridgeStream(res, [successEvent([reply('ok')])]),
+    { require_coding: true });
+  for (const target of app.router.targets.values()) app.router.coding.save(target, 'responses', { status: 'passed' });
+  const seen = interceptConnections(t, (_, n) => n < 3 && { code: 'UND_ERR_CONNECT_TIMEOUT' });
+  const response = await request('/v1/chat/completions', { ...hello, stream: true });
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /"content":"ok"/);
+  assert.equal(response.headers.get('x-llmux-attempts'), '3');
+  assert.deepEqual(seen, ['/a/responses', '/b/responses', '/b/responses']);
+  assert.equal(requests.length, 1);
+});
+
+test('a read timeout cannot replay the last POST', async t => {
+  const { app, request } = await gateway(t, () => assert.fail(), { require_coding: true });
+  app.router.coding.save(app.router.targets.get('a/model'), 'responses', { status: 'passed' });
+  const seen = interceptConnections(t, () => ({ code: 'ETIMEDOUT', syscall: 'read' }));
+  const response = await request('/v1/chat/completions', hello);
+  assert.equal(response.status, 502);
+  assert.match((await response.json()).error.message, /等待上游响应超时/);
+  assert.equal(seen.length, 1);
+});
+
+test('an unsent recovery probe waits for a new matching catalog, then requires real output before Chat returns', async t => {
+  const { app, request, requests } = await gateway(t, (item, res) => {
+    if (item.url.endsWith('/models')) return res.end('{"data":[{"id":"model"}]}');
+    mockProbe(item, res);
+  }, { monitor_verified: true, require_coding: true, auto_discover: true });
+  await app.ready;
+  const key = 'a/model';
+  const target = app.router.targets.get(key);
+  const checked = Date.now();
+  app.router.coding.save(target, 'responses', { status: 'passed', attempted_at: checked });
+  app.router.coding.save(app.router.targets.get('b/model'), 'responses', { error: 'HTTP 403' });
+  const seen = interceptConnections(t, (_, n) => n <= 3 && { code: 'ETIMEDOUT', syscall: 'connect' });
+  const send = () => request('/v1/chat/completions', hello);
+  assert.equal((await send()).status, 502);
+  await waitForChecks(app);
+  assert.equal(seen.length, 3);
+  const state = () => app.router.coding.snapshot(target, 'responses');
+  assert.equal(state().awaiting_catalog, true);
+  assert.equal(app.router.snapshot('chat')[0].targets[0].paused_responses.incident, '连接超时');
+  const unavailable = await send();
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.headers.get('x-should-retry'), 'false');
+  const { error } = await unavailable.json();
+  assert.match(error.message, /同步恢复后.*连接超时/);
+  assert.doesNotMatch(error.message, /403/);
+  const source = app.router.sources.get('a');
+  const ts = state().availability.checked_at;
+  source.catalog = { ts, models: ['model'] };
+  await app.router.coding.sample();
+  source.catalog = { ts: ts + 1, models: ['other'] };
+  await app.router.coding.sample();
+  source.catalog = { ts: ts + 2, models: ['model'] };
+  source.error = 'HTTP 403';
+  await app.router.coding.sample();
+  assert.equal(seen.length, 3);
+  assert.equal(app.router.clientModels('chat').includes('agent'), false);
+  await new Promise(resolve => setTimeout(resolve, 5));
+  app.reload();
+  await app.ready;
+  assert.equal(state().awaiting_catalog, true);
+  assert.equal(state().paused, true);
+  await Promise.all([app.router.coding.sample(), app.router.coding.sample()]);
+  assert.equal(seen.length, 4);
+  assert.equal(requests.filter(r => r.url.endsWith('/responses')).length, 1);
+  assert.equal(state().paused, false);
+  assert.equal(state().attempted_at, checked);
+  assert.equal(state().availability.status, 'passed');
+  for (const kind of ['chat', 'responses']) assert.ok(app.router.clientModels(kind).includes('agent'));
+});
+
+test('a failed reconnect cannot trigger a loop and a manual test never schedules early follow-ups', async t => {
+  const { app, request } = await gateway(t, (_, res) => res.end('{"data":[{"id":"model"}]}'),
+    { monitor_verified: true, require_coding: true, auto_discover: true });
+  await app.ready;
+  const { router } = app;
+  const target = router.targets.get('a/model');
+  router.coding.save(target, 'responses', { status: 'passed' });
+  const seen = interceptConnections(t, () => ({ code: 'UND_ERR_CONNECT_TIMEOUT' }));
+  router.coding.suspect(target, 'responses', '连接超时');
+  await waitForChecks(app);
+  const state = () => router.coding.snapshot(target, 'responses');
+  const sync = async () => {
+    router.sources.get('a').catalog.ts = Date.now() + 10;
+    await router.coding.sample();
+  };
+  router.coding.setSampling(target, 'responses', false);
+  await sync();
+  assert.equal(seen.length, 1);
+  router.coding.setSampling(target, 'responses', true);
+  await sync();
+  await sync();
+  assert.equal(seen.length, 2);
+  assert.equal(state().awaiting_catalog, false);
+  assert.equal(state().next_probe_at, state().availability.checked_at + 5 * 3600000);
+  const response = await request('/v1/chat/completions', hello);
+  assert.match((await response.json()).error.message, /计划于 .*复测可用性.*连接超时/);
+  await router.coding.probe(target, 'responses');
+  await sync();
+  assert.equal(state().awaiting_catalog, false);
+  assert.equal(seen.length, 3);
+});
 
 function streamObjects(raw) {
   assert.ok(raw.endsWith('data: [DONE]\n\n'));

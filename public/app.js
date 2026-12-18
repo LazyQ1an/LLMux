@@ -456,15 +456,17 @@ function probeResult(c) {
   if (!a) return stack('尚未单独检测', c.next_probe_at ? '复测 ' + checkTime(c.next_probe_at) : '');
   const stale = a.checked_at < (c.checked_at ?? 0);
   const label = a.error ? explain(a.error) : '可用 · ' + fmt(a.latency_ms) + ' ms';
-  return stack((stale ? '上次短测 · ' : '') + label, checkTime(a.checked_at) +
-    (c.next_probe_at ? ' · 复测 ' + checkTime(c.next_probe_at) : ''));
+  const pending = c.next_probe_at && c.awaiting_catalog ? ' · 同步恢复后补测' : '';
+  return stack((stale ? '上次短测 · ' : '') + label, checkTime(a.checked_at) + pending +
+    (c.next_probe_at ? (pending ? ' · 定时复测 ' : ' · 复测 ') + checkTime(c.next_probe_at) : ''));
 }
 
 function targetRow(t) {
   const q = t.quality;
   const c = t.coding ?? {};
   const blocked = q.status === 'blocked' || c.status === 'blocked';
-  const status = !t.has_api_key ? '缺少密钥' : q.disabled ? '已停用' : t.via_responses ? '经 Responses' : c.paused ? '已暂停' : blocked ? '已隔离' :
+  const status = !t.has_api_key ? '缺少密钥' : q.disabled ? '已停用' : t.via_responses ? '经 Responses' :
+    t.paused_responses ? 'Responses 暂停' : c.paused ? '已暂停' : blocked ? '已隔离' :
     !t.eligible ? '待验证' : !t.ready ? '冷却中' : t.rank === 1 ? '首选' : '备用';
   const speed = t.latency_ms != null ? fmt(t.latency_ms) + ' ms'
     : c.status === 'passed' && !c.error && c.latency_ms != null
@@ -480,7 +482,11 @@ function targetRow(t) {
       button.disabled = Boolean(c.checking || c.queued || state.routes.batch?.running);
       actions.append(button);
     };
-    test(c.queued ? '已排队' : c.probing ? '正在检测…' : '测可用性', 'availability');
+    if (t.via_responses || t.paused_responses) actions.append(action('查看 Responses', () => {
+      $('#route-type').value = 'responses_stream';
+      refresh();
+    }));
+    test(c.queued ? '已排队' : c.probing ? '正在检测…' : t.via_responses || t.paused_responses ? '测原生 Chat' : '测可用性', 'availability');
     if (c.first_check) test('编程首测', 'coding');
     else if (!c.sampling) test(c.booked ? '取消预约' : '预约复检', c.booked ? 'unbook' : 'book');
     if (c.status === 'passed' || c.sampling || c.paused) {
@@ -517,7 +523,7 @@ function explain(error) {
 
 function issue(t) {
   const c = t.coding ?? {};
-  return c.paused || c.status === 'blocked' || t.quality.status === 'blocked' || t.last_error ||
+  return t.paused_responses || c.paused || c.status === 'blocked' || t.quality.status === 'blocked' || t.last_error ||
     (c.error && c.status !== 'passed') || (c.availability?.error && c.availability.checked_at >= (c.checked_at ?? 0));
 }
 const ordered = m => [...m.targets].sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity));
@@ -617,8 +623,10 @@ function renderGroups() {
     const rows = targets.map(t => {
       const [name, status, speed, quality, last, buttons] = targetRow(t);
       const rate = t.price;
-      const details = el('div', 'channel-grid', stack('业务延迟', speed), stack('质量检查', quality),
-        stack(t.via_responses ? '原生 Chat 可用性' : '可用性', t.coding ? probeResult(t.coding) : '无需对话检测'), stack('最近成功 / 异常', last));
+      const details = el('div', 'channel-grid', stack('业务延迟', speed),
+        stack(t.via_responses || t.paused_responses ? '原生 Chat 质检' : '质量检查', quality),
+        stack(t.paused_responses ? 'Responses 可用性' : t.via_responses ? '原生 Chat 可用性' : '可用性',
+          t.coding ? probeResult(t.paused_responses || t.coding) : '无需对话检测'), stack('最近成功 / 异常', last));
       return el('section', 'card channel', el('div', 'card-head', name, status), details,
         el('div', 'channel-foot', el('small', 'muted', rate
           ? '每百万 Token · 输入 ' + usd(rate.input) + ' / 输出 ' + usd(rate.output) +
@@ -654,11 +662,12 @@ function renderGroups() {
   const rows = checks ? slice.map(({ m, t }) => {
     const c = t.coding ?? {};
     const label = t.quality.disabled ? '已停用' : t.quality.status === 'blocked' || c.status === 'blocked' ? '已隔离' :
-      c.checking ? '检测中' : c.queued ? '已排队' : c.paused ? '暂停中' : t.eligible ? '可路由' : '待验证';
+      c.checking ? '检测中' : c.queued ? '已排队' : t.paused_responses ? 'Responses 暂停' :
+      c.paused ? '暂停中' : t.eligible ? '可路由' : '待验证';
     const verdict = t.quality.status === 'blocked' ? t.quality.reason : c.error ? '未完成 · ' + explain(c.error) :
       c.status === 'passed' ? '通过' : c.reason ?? '尚未首测';
     return [stack(m.model, t.provider), badge(label, t.eligible ? 'ok' : 'off'),
-      stack(verdict, checkTime(c.attempted_at)), probeResult(c),
+      stack(verdict, checkTime(c.attempted_at)), probeResult(t.paused_responses || c),
       c.next_quality_at ? stack(checkTime(c.next_quality_at), c.booked ? '单次预约' : '每天') : '未安排', open(m.model)];
   }) : slice.map(m => {
     const eligible = ordered(m).filter(routable);

@@ -1,5 +1,18 @@
 import { randomInt } from 'node:crypto';
 
+// Only DNS and connection establishment failures prove that the POST was
+// never sent. A read timeout or reset could follow a billable generation.
+export function failedBeforeSend(error) {
+  const beforeSend = cause => {
+    if (Array.isArray(cause?.errors)) return cause.errors.length > 0 && cause.errors.every(beforeSend);
+    if (cause?.code === 'UND_ERR_CONNECT_TIMEOUT') return true;
+    if (cause?.syscall === 'getaddrinfo') return ['ENOTFOUND', 'EAI_AGAIN'].includes(cause.code);
+    return cause?.syscall === 'connect' &&
+      ['ETIMEDOUT', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(cause.code);
+  };
+  return beforeSend(error?.cause);
+}
+
 // Only expose fixed labels. Fetch and parser errors may include upstream data.
 export function upstreamProblem(error) {
   if (/^HTTP [1-5]\d{2}$/.test(error?.message)) return error.message;
@@ -10,10 +23,12 @@ export function upstreamProblem(error) {
     'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY'].includes(code)) return '上游 TLS 证书校验失败';
   if (['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(code)) return '等待上游响应超时';
   if (code === 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH') return '上游响应长度不符';
+  if (code === 'ETIMEDOUT' && error.cause.syscall === 'read') return '等待上游响应超时';
   if (['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) return '连接超时';
   if (['ENOTFOUND', 'EAI_AGAIN'].includes(code)) return '域名解析失败';
   if (['ECONNRESET', 'UND_ERR_SOCKET'].includes(code)) return '连接中断';
   if (['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code)) return '上游连接失败';
+  if (failedBeforeSend(error)) return '上游连接失败';
   if (error instanceof SyntaxError) return '上游数据格式错误';
   switch (error?.message) {
     case 'Incomplete response': return '上游响应不完整';

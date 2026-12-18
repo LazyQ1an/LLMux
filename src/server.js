@@ -13,7 +13,7 @@ import { forwardRequest, errorBody, normalizeUsage } from './proxy.js';
 import { Pricing, estimate } from './pricing.js';
 import { upstreamProblem } from './channels.js';
 
-export const VERSION = '0.3.2';
+export const VERSION = '0.3.3';
 const apiHelp = '请使用 OpenAI 兼容接口，Base URL 以 /v1 结尾。GET /v1/models，POST /v1/responses、/v1/chat/completions 或 /v1/embeddings。';
 const endpointPaths = /^\/(?:v1\/){0,2}(models|responses|chat\/completions|embeddings)\/?$/;
 const MAX_BODY = 16 * 1024 * 1024;

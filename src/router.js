@@ -234,10 +234,14 @@ export class Router {
       const targets = new Array(ranked.length);
       ranked.forEach((t, i) => {
         const s = this.state.get(t.key) ?? {};
+        const bridge = kind.startsWith('chat') && !t.eligible && this.coding.get(t, 'responses');
+        const pausedBridge = bridge?.status === 'passed' && bridge.paused &&
+          !t.quality.disabled && t.quality.status !== 'blocked' && !!t.providerConfig.api_key;
         targets[t.order] = {
           key: t.key, provider: t.provider, upstream_model: t.model,
           has_api_key: Boolean(t.providerConfig.api_key), quality: t.quality,
           via_responses: kind.startsWith('chat') && !t.eligible && this.canBridgeChat(t),
+          paused_responses: pausedBridge ? this.coding.snapshot(t, 'responses') : undefined,
           coding: kind === 'embeddings' ? null : this.coding.snapshot(t, familyOf(kind)),
           eligible: t.eligible, ready: t.ready, latency_ms: t.latency_ms, rank: t.eligible ? i + 1 : null,
           failures: s.failures ?? 0,

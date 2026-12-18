@@ -1,4 +1,4 @@
-import { apiProblem, matchesModel, upstreamHeaders, upstreamProblem } from './channels.js';
+import { apiProblem, failedBeforeSend, matchesModel, upstreamHeaders, upstreamProblem } from './channels.js';
 import { chatToResponses, chatResponse } from './chat-bridge.js';
 
 const RETRY_STATUS = new Set([401, 402, 403, 404, 408, 429]);
@@ -20,12 +20,19 @@ function unavailable(router, model, kind) {
   const group = router.ranked(model, kind);
   const families = kind.startsWith('chat') ? ['chat', 'responses'] : kind.startsWith('responses') ? ['responses'] : [];
   const enabled = group.filter(t => t.providerConfig.api_key && !t.quality.disabled && t.quality.status !== 'blocked');
-  const checks = enabled.flatMap(t => families.map(f => router.coding.get(t, f))).filter(Boolean);
-  const paused = checks.some(c => c.paused && c.status === 'passed');
-  const causes = [...new Set(checks.flatMap(c => [c.incident, c.error, c.status === 'blocked' && c.reason])
+  const checks = enabled.flatMap(t => families.map(f => router.coding.snapshot(t, f)));
+  const affected = checks.filter(c => c.paused && c.status === 'passed');
+  const paused = affected.length > 0;
+  const causes = [...new Set((paused ? affected : checks).map(c => c.incident || c.error || (c.status === 'blocked' && c.reason))
     .filter(Boolean))].slice(0, 3);
+  const next = Math.min(...affected.map(c => c.next_probe_at).filter(Boolean));
+  const schedule = affected.some(c => c.probing) ? '正在复测可用性' :
+    affected.some(c => c.awaiting_catalog && c.next_probe_at) ? '网关同步恢复后将补测可用性' :
+    Number.isFinite(next) ? '计划于 ' + new Date(next).toLocaleString('zh-CN', {
+      timeZoneName: 'short', hourCycle: 'h23', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
+    }) + ' 复测可用性' : '请联系管理员复测可用性';
   const reason = !group.some(t => t.providerConfig.api_key) ? '上游尚未配置密钥' :
-    !enabled.length ? '该模型的渠道已停用或隔离' : paused ? '上游网关状态异常，模型渠道已暂停，等待可用性复测' :
+    !enabled.length ? '该模型的渠道已停用或隔离' : paused ? '上游网关状态异常，已通过编程质检的渠道暂时停用，' + schedule :
       '该模型没有通过所需质检的渠道';
   const detail = causes.length ? '。最近检测结果为' + causes.join('、') : '';
   const hint = kind.startsWith('responses') && router.candidates(model, 'chat').length
@@ -115,10 +122,20 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
 
     try {
       const headers = upstreamHeaders(provider);
-      const upstream = await fetch(joinUrl(provider.base_url, endpoint), {
+      const connect = () => fetch(joinUrl(provider.base_url, endpoint), {
         method: 'POST', headers, signal, redirect: 'error',
         body: JSON.stringify({ ...body, model: target.model }),
       });
+      let upstream;
+      try { upstream = await connect(); }
+      catch (error) {
+        // Prefer fast failover. Only the last route can reconnect once, still
+        // inside its original timeout, before any HTTP request was sent.
+        if (hasFallback || index + 1 < targets.length || signal.aborted || !failedBeforeSend(error) ||
+            (client ? !router.canBridgeChat(target) : !router.eligible(target, kind))) throw error;
+        attempts++;
+        upstream = await connect();
+      }
       const { status } = upstream;
       if (RETRY_STATUS.has(status) || status >= 500) {
         // A failing upstream may leave its error body open indefinitely.

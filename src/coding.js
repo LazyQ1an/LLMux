@@ -1,4 +1,4 @@
-import { checkAvailability, checkCoding, upstreamProblem } from './channels.js';
+import { checkAvailability, checkCoding, failedBeforeSend, upstreamProblem } from './channels.js';
 
 // The service timezone controls both the daily quality window and key budgets.
 export function morning(now = Date.now(), days = 0) {
@@ -180,11 +180,11 @@ export class CodingChecks {
     if (quality.disabled || quality.status === 'blocked') return;
     this.queued.delete(channel(target, family));
     this.save(target, family, { ...item, paused: true, incident: reason, retry_at: Date.now(), sampling: true });
-    this.probe(target, family).catch(() => console.error('Recovery check failed'));
+    this.probe(target, family, undefined, true).catch(() => console.error('Recovery check failed'));
   }
 
   // A short probe can restore transport health, never a failed quality verdict.
-  async probe(target, family, onRequest) {
+  async probe(target, family, onRequest, automatic = false) {
     const key = channel(target, family);
     const router = this.router;
     const providerConfig = router.config.providers[target.provider];
@@ -193,19 +193,24 @@ export class CodingChecks {
     let finish;
     this.probing.set(key, new Promise(resolve => { finish = resolve; }));
     try {
+      // Consume a pending reconnect before I/O, even if the service restarts.
+      const current = this.get(target, family);
+      if (current?.awaiting_catalog) this.save(target, family, { ...current, awaiting_catalog: false });
       let result;
+      let unsent = false;
       try {
         onRequest?.();
         result = await checkAvailability({ ...target, providerConfig }, family,
           target.timeout_ms ?? providerConfig.timeout_ms ?? router.config.timeout_ms);
       } catch (error) {
+        unsent = failedBeforeSend(error);
         result = { error: upstreamProblem(error) };
       }
       if (router.retired) return;
       const item = this.get(target, family) ?? {};
       const now = Date.now();
       const availability = { ...result, checked_at: now, status: result.error ? 'failed' : 'passed' };
-      const patch = { ...item, availability };
+      const patch = { ...item, availability, awaiting_catalog: false };
       if (result.mismatch) router.blockMismatch(target);
       if (item.status === 'passed') {
         if (!result.error) {
@@ -213,6 +218,9 @@ export class CodingChecks {
           router.recovered(target);
         } else if (this.enabled(item)) {
           Object.assign(patch, { paused: true, retry_at: now + RETRY, incident: result.error });
+          // A transport failure before sending the automatic probe leaves
+          // one unused check. A fresh catalog can trigger it, never unpause.
+          patch.awaiting_catalog = automatic && unsent && providerConfig.discover && router.config.auto_discover;
         }
       }
       this.save(target, family, patch);
@@ -254,7 +262,7 @@ export class CodingChecks {
       if (passed && previous?.paused) router.recovered(target);
       return this.save(target, family, {
         ...outcome, ...attempt, sampling, opt_in: previous?.opt_in, scheduled, attempted_at: started, in_progress: undefined,
-        availability: previous?.availability,
+        availability: previous?.availability, awaiting_catalog: false,
         paused, retry_at: paused && outcome.status === 'passed' ? Date.now() + RETRY : null,
         incident: paused ? previous?.incident : null,
       });
@@ -299,15 +307,24 @@ export class CodingChecks {
     finally { this.dailyRunning = false; this.dailyQueue.clear(); }
   }
 
+  probeDue(target, family, now) {
+    const item = this.get(target, family);
+    if (!item?.paused || !item.retry_at) return false;
+    const state = this.snapshot(target, family, now);
+    if (!state.next_probe_at || state.queued || state.checking) return false;
+    if (now >= state.next_probe_at) return true;
+    if (!item.awaiting_catalog) return false;
+    const source = this.router.sources.get(target.provider);
+    return !source.error && source.catalog?.ts > item.availability?.checked_at &&
+      source.catalog.models.includes(target.model);
+  }
+
   async sample(now = Date.now()) {
     if (this.router.retired || this.recovering) return;
     const queue = [];
     for (const target of this.router.targets.values()) {
       for (const family of ['chat', 'responses']) {
-        const item = this.get(target, family);
-        if (!item?.paused || !item.retry_at || now < item.retry_at) continue;
-        const state = this.snapshot(target, family, now);
-        if (state.next_probe_at && !state.queued && !state.checking) queue.push({ target, family });
+        if (this.probeDue(target, family, now)) queue.push({ target, family });
       }
     }
     if (!queue.length) return;
@@ -315,8 +332,9 @@ export class CodingChecks {
     const worker = async () => {
       while (queue.length && !this.router.retired) {
         const { target, family } = queue.shift();
-        const state = this.snapshot(target, family);
-        if (state.next_probe_at && state.next_probe_at <= now && !state.queued) await this.probe(target, family);
+        if (!this.router.targets.has(target.provider + '/' + target.model) || !this.probeDue(target, family, now)) continue;
+        const scheduled = now >= this.get(target, family).retry_at;
+        await this.probe(target, family, undefined, scheduled);
       }
     };
     try { await Promise.all([worker(), worker()]); }
