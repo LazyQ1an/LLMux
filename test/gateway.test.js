@@ -9,6 +9,7 @@ import { loadConfig, normalizeConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
 import { createApp } from '../src/server.js';
 import { createUsageTap } from '../src/proxy.js';
+import { createAlerts } from '../src/alerts.js';
 
 async function setup(t, handler = () => {}, overrides = {}) {
   const calls = [];
@@ -52,6 +53,85 @@ async function setup(t, handler = () => {}, overrides = {}) {
   const summary = () => store.stats({ from: 0, to: Date.now() + 1 }).totals;
   return { calls, app, request, post, store, update, summary };
 }
+
+test('conversation excerpts are opt-in, administrator-only, and never forwarded again', async t => {
+  const { request, store, calls } = await setup(t, (_, res, body) => {
+    res.setHeader('content-type', body.stream ? 'text/event-stream' : 'application/json');
+    const message = { content: '<b>visible answer</b>', reasoning_content: 'upstream supplied', tool_calls: [{ function: { arguments: 'do not record' } }] };
+    if (!body.stream) return res.end(JSON.stringify({ model: 'main', choices: [{ message }] }));
+    res.end('data: ' + JSON.stringify({ model: 'main', choices: [{ delta: message, finish_reason: 'stop' }] }) + '\n\ndata: [DONE]\n\n');
+  });
+  const key = store.createKey('private');
+  const infer = async (prompt, stream = false) => {
+    const r = await request('/v1/chat/completions', { key: key.key, method: 'POST', body: {
+      model: 'one', stream, messages: [{ role: 'system', content: 'system text' }, { role: 'user', content: prompt }],
+    } });
+    await r.text();
+    return '/admin/request-content/' + r.headers.get('x-request-id');
+  };
+  assert.equal((await request(await infer('disabled'))).status, 404);
+  const update = await request('/admin/keys/' + key.id, { method: 'PATCH', body: { capture: true } });
+  assert.equal((await update.json()).capture, true);
+  const recent = await infer('test user text', true);
+  assert.equal((await request(recent, { key: key.key })).status, 401);
+  assert.deepEqual(await (await request(recent)).json(), {
+    input: 'test user text', answer: '<b>visible answer</b>', reasoning: 'upstream supplied',
+  });
+  const later = await infer('another request');
+  assert.equal((await (await request(later)).json()).reasoning, 'upstream supplied');
+  assert.doesNotMatch(JSON.stringify(calls.at(-1).body), /test user text|upstream supplied/);
+  await request('/admin/keys/' + key.id + '/content', { method: 'DELETE' });
+  assert.equal((await request(recent)).status, 404);
+  assert.equal((await request(later)).status, 404);
+});
+
+test('a split terminal delimiter is forwarded before closing an otherwise stuck upstream stream', async t => {
+  const { post } = await setup(t, (_, res) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"model":"main","choices":[{"index":0,"delta":{"content":"ok"}}]}\r\n\r\ndata: [DONE]\r\n');
+    setTimeout(() => res.write('\r\n'), 30);
+  }, { timeout_ms: 10000 });
+  const r = await post({ model: 'one', stream: true });
+  assert.match(await r.text(), /data: \[DONE\]\r\n\r\n$/);
+});
+
+test('after a final Chat choice an abrupt close can supply DONE; partial output never replays', async t => {
+  const { post, store, calls } = await setup(t, (_, res, body) => {
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write('data: {"model":"main","choices":[{"index":0,"delta":{"content":"partial"}}]}\n\n');
+    if (body.n == null) res.write('data: {"model":"main","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n');
+    setTimeout(() => res.socket?.destroy(), 40);
+  }, { cooldown_ms: 0 });
+  const final = await post({ model: 'fast', stream: true });
+  assert.match(await final.text(), /data: \[DONE\]\n\n$/);
+  const partial = await post({ model: 'fast', stream: true, n: 2 });
+  assert.match(await partial.text(), /"code":"stream_interrupted"/);
+  assert.equal(calls.length, 2);
+  const logs = store.stats({ from: 0, to: Date.now() + 1, logs: true }).recent.rows;
+  assert.equal(logs.find(r => r.request_id === final.headers.get('x-request-id')).usage_incomplete, 1);
+});
+
+test('alert delivery sends only diagnostic metadata and never exposes the trigger secret', async () => {
+  const store = new Store(':memory:');
+  const sent = [];
+  try {
+    const alerts = createAlerts(store, { webhook: '', fetcher: async (target, options) => {
+      sent.push({ target, options });
+      return Response.json({});
+    } });
+    assert.equal(alerts.configure('https://fwalert.com.other.invalid/no'), false);
+    assert.equal(alerts.configure('https://fwalert.com/secret'), true);
+    alerts.report('request-id', 503, 'private reason', 'failure');
+    await new Promise(resolve => setImmediate(resolve));
+    alerts.report('next-id', 502, 'private reason', 'failure');
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].options.redirect, 'error');
+    assert.match(sent[0].target.searchParams.get('message'), /503.*request-id/);
+    assert.doesNotMatch(sent[0].target.href, /private reason/);
+    assert.doesNotMatch(JSON.stringify(alerts.view()), /secret/);
+    assert.equal(await alerts.test(), true);
+  } finally { store.close(); }
+});
 
 test('retryable error with an unfinished body does not block fallback', async t => {
   const { post, calls, summary } = await setup(t, (_, res) => {

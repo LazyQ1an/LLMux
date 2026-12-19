@@ -1,6 +1,7 @@
 // Local UI workshop. No production config, credentials, database or upstream calls.
 import fs from 'node:fs';
 import http from 'node:http';
+import { randomUUID } from 'node:crypto';
 import { normalizeConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
 import { createApp } from '../src/server.js';
@@ -55,6 +56,7 @@ for (const [i, t] of [...app.router.targets.values()].entries()) {
     app.router.coding.save(t, family, {
       status: i === 2 ? 'blocked' : 'passed', checked_at: Date.now(), attempted_at: Date.now(),
       reason: i === 2 ? '工具参数错误' : '工具、多轮上下文、代码推理通过',
+      tool_mode: i === 1 ? 'text' : undefined,
     });
   }
 }
@@ -97,6 +99,7 @@ app.router.check = async t => app.router.setQuality(t, {
   status: 'passed', checked_at: Date.now(), reason: '模拟通过 3/3',
 });
 const keys = ['生产环境', '客服助手', '开发测试'].map(name => store.createKey(name));
+store.updateKey(keys[0].id, { capture: true });
 store.updateKey(keys[2].id, { disabled: true });
 store.updateKey(keys[0].id, { limits: { concurrent: 4, rpm: 30, requests: 500, tokens: 500000, usd: 5 } });
 const now = new Date();
@@ -140,6 +143,12 @@ for (const key of keys) {
   store.db.prepare('UPDATE keys SET created_at = ?, last_used_at = ? WHERE id = ?')
     .run(now.getTime() - 31 * 86400_000, key.lastUsed, key.id);
 }
+const exampleId = randomUUID();
+store.record({ request_id: exampleId, ts: Date.now(), key_id: keys[0].id, key_name: keys[0].name,
+  model: 'gpt-4o', endpoint: '/v1/responses', status: 200, ok: true, attempts: 1, total_tokens: 120 });
+store.saveContent(exampleId, keys[0].id, '帮我整理这一轮要测试的功能。', {
+  answer: '先验证工具调用、对话回看和流式断线恢复。', reasoning: '演示用的推理摘要。',
+});
 
 const clients = new Set();
 const pending = new Set();
@@ -170,7 +179,7 @@ http.createServer((req, res) => {
   } else if (path === '/preview.js') {
     res.writeHead(200, { 'content-type': 'text/javascript; charset=utf-8' });
     res.end(fs.readFileSync(new URL('./preview-client.js', import.meta.url)));
-  } else if (path === '/admin/reload' || path.startsWith('/v1/')) {
+  } else if (path === '/admin/alerts' && req.method !== 'GET' || path === '/admin/reload' || path.startsWith('/v1/')) {
     res.writeHead(403, { 'content-type': 'application/json' });
     res.end(JSON.stringify({ error: { message: '预览模式不读取配置或转发请求' } }));
   } else {

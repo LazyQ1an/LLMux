@@ -1,6 +1,6 @@
 {
   "name": "llmux",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "Lightweight AI API aggregator: OpenAI-compatible gateway with keys, routing/fallback and usage stats",
   "type": "module",
   "repository": { "type": "git", "url": "git+https://github.com/LazyQ1an/LLMux.git" },
@@ -10,6 +10,7 @@
   "scripts": {
     "start": "node src/cli.js serve",
     "dev": "node scripts/preview.js",
+    "check": "node scripts/check.js",
     "test": "node --test"
   },
   "license": "MIT"

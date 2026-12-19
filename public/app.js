@@ -24,6 +24,7 @@ const paths = {
   success: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M8 12l3 3 5-6',
   layers: 'm2 7 10-5 10 5-10 5ZM2 12l10 5 10-5M2 17l10 5 10-5',
   clock: 'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 6v6l4 2',
+  bell: 'M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9m-8 12a2 2 0 0 0 4 0',
 };
 
 function svg(tag, attrs) {
@@ -188,6 +189,7 @@ async function api(path, method = 'GET', payload) {
 }
 
 function showLogin(message = '') {
+  stopAlertPoll();
   state.key = '';
   state.revision++;
   state.tab = 'stats';
@@ -206,6 +208,8 @@ function showLogin(message = '') {
   sessionStorage.removeItem(storageKey);
   $('#log-search').value = $('#provider-filter').value = '';
   $('#log-filter').value = 'all';
+  state.logKey = null;
+  $('#alert-form').reset();
   $('#trace-modal').close();
   $('#mapping').close();
   state.logPage = 1;
@@ -224,7 +228,7 @@ function showLogin(message = '') {
   $('#login-error').textContent = message;
   $('#login').hidden = false;
   $('#app').hidden = $('#tabs').hidden = $('#logout').hidden = true;
-  for (const id of ['stat-cards', 'chart', 'by-model', 'by-key', 'view-keys', 'upstreams', 'groups', 'requests', 'log-list', 'trace-body', 'route-summary']) {
+  for (const id of ['stat-cards', 'chart', 'by-model', 'by-key', 'view-keys', 'upstreams', 'groups', 'requests', 'log-list', 'trace-body', 'route-summary', 'alert-list', 'alert-state', 'alert-delivery']) {
     $('#' + id).replaceChildren();
   }
   drawWaves();
@@ -246,7 +250,8 @@ async function login(key, remember) {
     $('#app').hidden = $('#tabs').hidden = $('#logout').hidden = false;
     const [tab, route] = location.hash.slice(1).split('/');
     if (['providers', 'models', 'tools', 'checks'].includes(route)) state.route = route;
-    switchTab(['keys', 'routes', 'logs'].includes(tab) ? tab : 'stats');
+    switchTab(['keys', 'routes', 'logs', 'alerts'].includes(tab) ? tab : 'stats');
+    startAlertPoll();
   } catch (e) {
     showLogin(e.message);
   } finally {
@@ -398,6 +403,15 @@ function filterKey(key) {
   switchTab('stats');
 }
 
+function showKeyLogs(key) {
+  state.logKey = key;
+  state.logPage = 1;
+  $('#log-search').value = '';
+  $('#log-filter').value = 'all';
+  switchTab('logs');
+}
+$('#log-clear-key').onclick = () => showKeyLogs(null);
+
 function renderKeys({ keys }) {
   const rows = keys.map(k => [
     action(stack(k.name, k.prefix + '…'), () => filterKey(k), 'link drill'),
@@ -409,7 +423,14 @@ function renderKeys({ keys }) {
     stack((k.active ?? 0) + ' / ' + (k.limits?.concurrent || '不限') + ' 并发',
       (k.limits?.rpm || '不限') + ' 次 / 分钟'),
     time(k.last_used_at),
-    el('div', 'actions', action('查看用量', () => filterKey(k)), action('编辑限额', () => editKey('rename', k)),
+    stack(badge(k.capture ? '记录中' : '未开启', k.capture ? 'ok' : 'off'),
+      action('查看请求', () => showKeyLogs(k), 'link')),
+    el('div', 'actions', action('查看用量', () => filterKey(k)), action('编辑设置', () => editKey('rename', k)),
+      action('清空对话', async () => {
+        if (!await confirmAction('清空对话记录', '永久删除「' + k.name + '」已保存的对话摘录。用量和请求轨迹会保留。', '清空')) return;
+        try { await api('/admin/keys/' + k.id + '/content', 'DELETE'); toast('已清空对话记录'); }
+        catch (err) { toast(err.message); }
+      }),
       action(k.disabled ? '启用' : '禁用', async e => {
         const button = e.currentTarget;
         if (!k.disabled && !await confirmAction('禁用密钥', '禁用「' + k.name + '」后，使用它的客户端将无法继续请求。可随时重新启用。', '禁用')) return;
@@ -423,7 +444,7 @@ function renderKeys({ keys }) {
       }), action('删除', () => editKey('delete', k), 'danger')),
   ]);
   $('#view-keys').replaceChildren(panel('访问密钥', `${keys.filter(k => !k.disabled).length} / ${keys.length} 已启用`,
-    table(['名称 / 前缀', '状态', '今日用量 / 上限', '今日估算 / 预算', '速率限制', '最近使用', '操作'], rows, '还没有 API 密钥，点击“创建密钥”开始接入。')));
+    table(['名称 / 前缀', '状态', '今日用量 / 上限', '今日估算 / 预算', '速率限制', '最近使用', '对话回看', '操作'], rows, '还没有 API 密钥，点击“创建密钥”开始接入。')));
 }
 
 const types = { language: '对话', embeddings: '向量嵌入', images: '图片生成', speech: '语音合成',
@@ -455,6 +476,19 @@ function viewTrace(r) {
   const detail = $('#trace-body');
   const attempts = r.trace ?? [];
   const stamp = r.request_id ? el('div', 'row-id', el('code', '', r.request_id), copyId(r.request_id)) : '旧记录未分配请求 ID';
+  const contents = el('div', 'record-content');
+  if (r.request_id) contents.append(action('读取对话摘录', async e => {
+    const button = e.currentTarget;
+    button.disabled = true;
+    try {
+      const { input, answer, reasoning } = await api('/admin/request-content/' + encodeURIComponent(r.request_id));
+      contents.replaceChildren(el('h3', '', '已保留的对话摘录'),
+        ...[['近期用户文字', input], ['回答', answer], ['上游提供的推理或摘要', reasoning]].map(([label, value]) =>
+          el('section', '', el('h4', '', label), el('pre', '', value || '无记录'))));
+    } catch (error) {
+      if (button.isConnected) contents.replaceChildren(el('p', 'muted', error.message));
+    } finally { button.disabled = false; }
+  }));
   detail.replaceChildren(stamp, el('div', 'trace-info',
     stack('请求模型', r.model), stack('调用密钥', r.key_name ?? '—'), stack('入口接口', r.endpoint),
     stack('等待 / 总时长', (r.wait_ms == null ? '—' : ms(r.wait_ms)) + ' / ' + ms(r.latency_ms)),
@@ -468,13 +502,17 @@ function viewTrace(r) {
         el('small', '', '/' + a.api + ' · ' + ms(a.ms) + (a.local_tool ? ' · 本地工具调用' : '') +
           (a.summary ? a.usage?.total_tokens ? ' · ' + fmt(a.usage.prompt_tokens) + ' 输入 / ' +
             fmt(a.usage.completion_tokens) + ' 输出 · ' + usd(a.cost_usd) : ' · 未返回用量' : '') +
+          (a.text_tools ? ' · 文本工具兼容' : '') +
           (a.reason ? ' · ' + a.reason : i < attempts.length - 1 ? ' · 继续请求' : '')), compactTrace(a.compact)))),
-    el('small', 'muted', '合计包含摘要用量，费用按每次生成分别估算。日志不保存对话或摘要正文。'));
+    el('small', 'muted', '合计包含摘要用量，费用按每次生成分别估算。'), contents);
   $('#trace-modal').showModal();
 }
 $('#trace-close').onclick = () => $('#trace-modal').close();
+$('#trace-modal').addEventListener('close', () => $('#trace-body').replaceChildren());
 
 function renderLogs({ recent }) {
+  $('#log-key-scope').hidden = !state.logKey;
+  $('#log-key-name').textContent = state.logKey ? '当前密钥 · ' + state.logKey.name : '';
   const { rows, count, pages, page } = recent;
   const list = rows.map(r => [
     stack(time(r.ts), r.key_name ?? '—'), stack(r.model, (r.endpoint ?? '—') + (r.stream ? ' · 流式' : '')),
@@ -569,7 +607,7 @@ async function channelAction(button, target, op) {
   const name = target.key + ' · ' + label;
   const daily = '每日 08:00（' + state.routes.check_timezone + '）启动编程质检，每天最多一轮。';
   const auto = state.routes.monitor_verified ? '通过后默认开启每日巡检和故障复测，可能持续产生费用。' : '';
-  if (op === 'coding' && !await confirmAction('编程首测', name + '。最多 2 次请求，每次含约 3 万字符的合成代码，可能收费。首测当天不再质检。' + auto, '开始首测')) return;
+  if (op === 'coding' && !await confirmAction('编程首测', name + '。原生工具正常时最多 2 次请求。缺少原生工具时，自动补测文本兼容，整轮最多 3 次。可能收费，首测当天不再质检。' + auto, '开始首测')) return;
   if (op === 'availability' && !await confirmAction('检测可用性', name + '。发送 1 次简短请求，可能收费。失败会暂停已开启巡检的合格渠道。检测成功可恢复连接故障，不能替代编程质检。', '立即检测')) return;
   if (op === 'book' && !await confirmAction('预约一次编程复检', name + '。' + daily + '首测当天跳过。最多 2 次合成代码请求，可能收费。' + auto, '预约复检')) return;
   if (op === 'sample_on' && !await confirmAction('开启定时巡检', name + '。' + daily + '每轮最多 2 次请求。业务故障立即检查可用性，失败后每 5 小时再发 1 次短请求。可能持续产生费用，可随时关闭。')) return;
@@ -578,7 +616,7 @@ async function channelAction(button, target, op) {
   if (op === 'disable' && !await confirmAction('停用渠道', target.key + ' 将退出所有接口的路由和自动巡检。', '停用')) return;
   button.disabled = true;
   try {
-    const result = await api('/admin/channel', 'POST', { key: target.key, action: op, kind });
+    const result = await api('/admin/channel', 'POST', { key: target.key, action: op, kind, auto_tools: op === 'coding' });
     toast(op === 'coding' ? '已开始编程首测' : op === 'availability' ? '已开始检测可用性' :
       op === 'book' ? '已预约复检 · ' + checkTime(result.next_quality_at) : op === 'unbook' ? '已取消预约' :
       op.startsWith('sample_') ? result.sampling ? '已开启定时巡检' : '已关闭定时巡检' :
@@ -651,7 +689,7 @@ function targetRow(t) {
     }
   }
   if (!q.inherited) actions.append(action(q.disabled ? '恢复' : '停用', e => channelAction(e.currentTarget, t, q.disabled ? 'enable' : 'disable')));
-  const stage = c.request_count === 2 ? '工具回传' : c.request_count === 1 ? '工具调用' : '质检';
+  const stage = c.request_count >= 2 ? '工具质检' : c.request_count === 1 ? '工具调用' : '质检';
   const reason = q.status === 'blocked' ? q.reason : !t.coding ? t.category === 'realtime' ? '暂不支持实时音频连接' :
     t.category === 'language' ? '请切换至对话接口查看' : types[t.category] + (t.eligible ? ' · 无需编程质检' :
       t.type === 'auto' && t.category !== 'embeddings' ? ' · 在渠道设置中选择类型即可开放' : ' · 请切换至对应接口查看') :
@@ -659,6 +697,7 @@ function targetRow(t) {
     c.error ? '上次' + stage + '未完成 · ' + explain(c.error) : c.reason ?? (state.routes.require_coding ? null : q.reason) ?? (skipCheck ? '无需对话质检' : '尚未验证此接口');
   const checked = c.attempted_at ?? c.checked_at ?? (state.routes.require_coding ? null : q.checked_at);
   const detail = [c.next_quality_at ? (c.booked ? '已预约 ' : '下次质检 ') + checkTime(c.next_quality_at) : '',
+    c.status === 'passed' && c.tool_mode === 'text' || t.bridge_coding?.status === 'passed' && t.bridge_coding.tool_mode === 'text' ? '已通过文本工具兼容' : '',
     !c.checking && !c.paused && c.error && c.status ? (c.status === 'passed' ? '保留上次通过' : '保留上次隔离') : '',
     !c.checking && c.request_count ? c.request_count + ' 次请求' : '',
     !c.checking && checked ? '上次 ' + checkTime(checked) : ''].filter(Boolean).join(' · ');
@@ -727,14 +766,14 @@ function updateBatchButton(items, inspect) {
     const chosen = new Set(keys.filter(k => inspect || unique.get(k).coding?.status === 'passed' || !nonChat.test(unique.get(k).upstream_model)));
     const coding = mode === 'coding';
     const description = scope + ' · ' + family + '。' + (coding
-      ? '只测新渠道，每条最多 2 次请求，每次含约 3 万字符的合成代码。当天不重复质检。' +
+      ? '只测新渠道。原生工具正常时最多 2 次，缺少工具时自动补测文本兼容，每条最多 3 次。当天不重复质检。' +
         (state.routes.monitor_verified ? '通过后默认每天 08:00 质检并开启故障复测。' : '')
       : '仅检查可用性，每条 1 次短请求。失败会暂停已开启巡检的合格渠道，成功不能替代编程质检。') + '可能产生上游费用。' +
       '关闭页面后任务继续。' + (chosen.size < keys.length ? '疑似非对话模型默认未选。' : '');
-    if (!await confirmAction(label, description, coding ? '开始首测' : '检测可用性', { keys, chosen, perChannel: coding ? 2 : 1 })) return;
+    if (!await confirmAction(label, description, coding ? '开始首测' : '检测可用性', { keys, chosen, perChannel: coding ? 3 : 1 })) return;
     button.disabled = true;
     try {
-      const job = await api('/admin/batch', 'POST', { kind, mode, keys: keys.filter(k => chosen.has(k)) });
+      const job = await api('/admin/batch', 'POST', { kind, mode, auto_tools: coding, keys: keys.filter(k => chosen.has(k)) });
       state.dismissed = null;
       toast('已提交 ' + job.total + ' 条渠道');
       if (state.tab === 'routes') await refresh();
@@ -1142,6 +1181,8 @@ function editKey(mode, key) {
   $('#modal-error').textContent = '';
   $('#name-field').hidden = deleting;
   $('#key-limits').hidden = $('#key-limits').disabled = deleting;
+  $('#key-capture-field').hidden = deleting;
+  $('#key-capture').checked = Boolean(key?.capture);
   for (const input of $$('[data-limit]')) input.value = key?.limits?.[input.dataset.limit] || '';
   $('#key-reveal').hidden = true;
   const input = $('#key-name');
@@ -1162,6 +1203,7 @@ function editKey(mode, key) {
     const name = input.value.trim();
     const fields = [...$$('[data-limit]')];
     const limits = Object.fromEntries(fields.map(n => [n.dataset.limit, Number(n.value)]));
+    const capture = $('#key-capture').checked;
     if (!deleting && !name) {
       $('#modal-error').textContent = '请输入密钥名称';
       return;
@@ -1174,17 +1216,18 @@ function editKey(mode, key) {
     $('#modal-error').textContent = '';
     try {
       if (!key) {
-        const created = await api('/admin/keys', 'POST', { name, limits });
+        const created = await api('/admin/keys', 'POST', { name, limits, capture });
         $('#modal-title').textContent = '密钥已创建';
         $('#modal-desc').textContent = '完整密钥只显示一次，请立即复制并妥善保存。';
         $('#key-limits').hidden = $('#name-field').hidden = submit.hidden = true;
+        $('#key-capture-field').hidden = true;
         $('#key-reveal').hidden = false;
         $('#modal-key').textContent = created.key;
         $('#modal-copy').replaceChildren(icon('copy'), '复制');
         $('#modal-copy').focus();
         close.textContent = '完成';
       } else {
-        await api('/admin/keys/' + key.id, deleting ? 'DELETE' : 'PATCH', deleting ? undefined : { name, limits });
+        await api('/admin/keys/' + key.id, deleting ? 'DELETE' : 'PATCH', deleting ? undefined : { name, limits, capture });
         dialog.close();
         toast(deleting ? '密钥已删除' : '密钥与限额已保存');
       }
@@ -1194,15 +1237,86 @@ function editKey(mode, key) {
   };
 }
 
+const alertPhases = { stream: '流中断', recovered: '已回退', failure: '请求失败' };
+let alertTimer, alertEpoch = 0, lastAlert = null, alertRows;
+function renderAlerts(data) {
+  $('#alert-state').replaceChildren(badge(data.configured ? '已配置' : '未配置', data.configured ? 'ok' : 'off'));
+  $('#alert-webhook').disabled = $('#alert-save').disabled = data.managed;
+  $('#alert-webhook').placeholder = data.managed ? '由服务器环境变量配置' : '粘贴饭碗警告规则中的触发链接';
+  $('#alert-test').disabled = !data.configured;
+  $('#alert-remove').disabled = !data.configured || data.managed;
+  $('#alert-delivery').textContent = data.delivered ? time(data.delivered.ts) +
+    (data.delivered.ok ? ' · 饭碗警告已接受请求' : ' · 未能送达' + (data.delivered.status ? ' · HTTP ' + data.delivered.status : '')) : '';
+  const signature = (data.recent[0]?.id ?? 0) + '/' + data.recent.length;
+  if (signature === alertRows) return;
+  alertRows = signature;
+  const rows = data.recent.map(a => [time(a.ts), badge(alertPhases[a.phase] ?? '网关异常', a.phase === 'recovered' ? 'ok' : 'warn'),
+    stack('HTTP ' + a.status, a.reason || '—'),
+    el('div', 'row-id', el('code', '', a.requestId), copyId(a.requestId))]);
+  $('#alert-list').replaceChildren(panel('最近告警', '最多 50 条 · 当前运行期间', table(['时间', '事件', '状态 / 原因', '请求 ID'], rows, '当前没有告警')));
+}
+
+function stopAlertPoll() {
+  alertEpoch++;
+  clearTimeout(alertTimer);
+  lastAlert = null;
+  alertRows = undefined;
+}
+
+function startAlertPoll() {
+  stopAlertPoll();
+  const epoch = alertEpoch;
+  async function poll() {
+    if (epoch !== alertEpoch || !state.key) return;
+    if (!document.hidden) {
+      try {
+        const data = await api('/admin/alerts');
+        if (epoch !== alertEpoch) return;
+        const latest = data.recent[0];
+        if (lastAlert && latest && latest.id > lastAlert) toast('网关告警 · ' + (alertPhases[latest.phase] ?? '请求异常') + ' · HTTP ' + latest.status);
+        lastAlert = latest?.id ?? 1;
+        if (state.tab === 'alerts') renderAlerts(data);
+      } catch { /* The current view remains usable during a connection interruption. */ }
+    }
+    if (epoch === alertEpoch) alertTimer = setTimeout(poll, 5000);
+  }
+  void poll();
+}
+
+$('#alert-form').onsubmit = async e => {
+  e.preventDefault();
+  const field = $('#alert-webhook');
+  if (!field.value.trim()) return toast('请先填写饭碗警告触发链接');
+  try {
+    renderAlerts(await api('/admin/alerts', 'PATCH', { webhook: field.value.trim() }));
+    field.value = '';
+    toast('触发链接已保存');
+  } catch (error) { toast(error.message); }
+};
+$('#alert-remove').onclick = async () => {
+  if (!await confirmAction('清除饭碗警告链接', '清除后停止向饭碗警告发送通知，面板告警继续记录。', '清除链接')) return;
+  try { renderAlerts(await api('/admin/alerts', 'PATCH', { webhook: '' })); toast('触发链接已清除'); }
+  catch (error) { toast(error.message); }
+};
+$('#alert-test').onclick = async e => {
+  const button = e.currentTarget;
+  if (!await confirmAction('发送测试告警', '会触发饭碗警告中配置的通知方式，可能产生通知费用。', '发送测试')) return;
+  button.disabled = true;
+  try { renderAlerts(await api('/admin/alerts', 'POST')); toast('饭碗警告已接受测试请求'); }
+  catch (error) { toast(error.message); }
+  finally { if (state.key && state.tab === 'alerts') refresh(); }
+};
+
 async function refresh() {
   const revision = ++state.revision;
   const filter = state.filter ? '&key_id=' + encodeURIComponent(state.filter.id) + '&page=' + state.page : '';
   const [path, render] = {
     stats: [`/admin/stats?days=${state.days}&calendar=1${filter}`, renderStats],
     keys: ['/admin/keys', renderKeys],
-    logs: ['/admin/stats?logs=1&calendar=1&days=' + state.days + '&page=' + state.logPage +
+    logs: ['/admin/stats?logs=1&calendar=1&days=' + state.days + '&page=' + state.logPage + (state.logKey ? '&key_id=' + state.logKey.id : '') +
       '&result=' + $('#log-filter').value + '&q=' + encodeURIComponent($('#log-search').value.trim()), renderLogs],
     routes: ['/admin/models?kind=' + $('#route-type').value, renderRoutes],
+    alerts: ['/admin/alerts', renderAlerts],
   }[state.tab];
   const view = $('#view-' + state.tab);
   // Reserve the layout without showing results for a different key or interval.
@@ -1249,6 +1363,7 @@ function switchTab(tab) {
 for (const node of $$('[data-icon]')) node.replaceWith(icon(node.dataset.icon));
 for (const btn of $$('[data-tab]')) btn.onclick = () => {
   if (btn.dataset.tab === 'stats') state.filter = null;
+  if (btn.dataset.tab === 'logs') state.logKey = null;
   switchTab(btn.dataset.tab);
 };
 for (const btn of $$('[data-days]')) btn.onclick = () => {

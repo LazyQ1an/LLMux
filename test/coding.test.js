@@ -94,6 +94,58 @@ async function waitForChecks(app) {
   assert.equal(checks.pending.size + checks.probing.size, 0);
 }
 
+for (const family of ['chat', 'responses']) {
+  test(family + ' automatically enables proven text tools on the original model ID', async t => {
+    const responses = family === 'responses';
+    const reply = (res, model, content) => {
+      res.setHeader('content-type', 'application/json');
+      res.end(JSON.stringify(responses ? { model, status: 'completed', output: [
+        { type: 'message', content: [{ type: 'output_text', text: content }] },
+      ] } : { model, choices: [{ message: { content }, finish_reason: 'stop' }] }));
+    };
+    const { app, request, requests } = await gateway(t, ({ body }, res) => {
+      if (body.tools) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ error: { code: 'unsupported_tool' } }));
+      }
+      const input = body.input ?? body.messages;
+      const contract = input[0]?.content;
+      if (!contract?.includes('Available functions:')) {
+        if (input.some(m => m.content?.includes('ACTIVE_SYMBOL='))) {
+          const index = input.findIndex(m => m.content?.includes('ACTIVE_SYMBOL='));
+          const offset = Number(input[index].content.match(/OFFSET=(\d+)/)[1]);
+          const n = Number(input.at(-1).content.match(/\+ (\d+)/)[1]);
+          return reply(res, body.model, String(offset % 7 * 3 + n));
+        }
+        return reply(res, body.model, 'plain chat');
+      }
+      const symbol = input.find(m => m.content?.includes('ACTIVE_SYMBOL='))?.content.match(/ACTIVE_SYMBOL=(\w+)/)[1] ?? 'runtime';
+      return reply(res, body.model, JSON.stringify({ llmux_tool: 'read_symbol', arguments: { symbol } }));
+    }, { require_coding: true });
+
+    assert.equal((await request('/admin/channel', { key: 'a/model', kind: family, action: 'coding', auto_tools: true })).status, 202);
+    await waitForChecks(app);
+    const channel = app.router.coding.snapshot(app.router.targets.get('a/model'), family);
+    assert.equal(channel.status, 'passed', JSON.stringify(channel));
+    assert.equal(channel.tool_mode, 'text');
+    assert.equal(channel.request_count, 3);
+    const endpoint = responses ? '/v1/responses' : '/v1/chat/completions';
+    const fn = { name: 'read_symbol', parameters: { type: 'object', properties: { symbol: { type: 'string' } }, required: ['symbol'] } };
+    const messages = [{ role: 'user', content: 'Look up runtime.' }];
+    const r = await request(endpoint, { model: 'agent', ...(responses
+      ? { input: messages, tools: [{ type: 'function', ...fn }], tool_choice: { type: 'function', name: fn.name } }
+      : { messages, tools: [{ type: 'function', function: fn }], tool_choice: { type: 'function', function: { name: fn.name } } }) });
+    const data = await r.json();
+    assert.equal(r.status, 200, JSON.stringify(data));
+    const call = responses ? data.output[0] : data.choices[0].message.tool_calls[0].function;
+    assert.deepEqual(JSON.parse(call.arguments), { symbol: 'runtime' });
+    assert.equal(requests.at(-1).body.tools, undefined);
+    const plain = await request(endpoint, { model: 'agent', ...(responses ? { input: messages } : { messages }) });
+    assert.equal(plain.status, 200);
+    assert.deepEqual(requests.at(-1).body.input ?? requests.at(-1).body.messages, messages);
+  });
+}
+
 test('upstream diagnostics use fixed labels without echoing response data', () => {
   const error = new Error('private payload', { cause: { code: 'ETIMEDOUT' } });
   assert.equal(upstreamProblem(error), '连接超时');

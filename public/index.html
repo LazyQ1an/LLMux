@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LLMux 管理面板</title>
   <link rel="icon" href="/ui/logo.svg">
-  <link rel="stylesheet" href="/ui/style.css">
-  <script type="module" src="/ui/app.js"></script>
+  <link rel="stylesheet" href="/ui/style.css?v=0.6.0">
+  <script type="module" src="/ui/app.js?v=0.6.0"></script>
 </head>
 <body>
   <header>
@@ -17,6 +17,7 @@
         <button data-tab="logs"><i data-icon="logs"></i>请求日志</button>
         <button data-tab="keys"><i data-icon="key"></i>API 密钥</button>
         <button data-tab="routes"><i data-icon="route"></i>模型路由</button>
+        <button data-tab="alerts"><i data-icon="bell"></i>告警</button>
       </nav>
       <div class="tools">
         <span id="health" role="status">连接中</span>
@@ -115,6 +116,7 @@
         <div id="requests" hidden></div>
       </div>
       <div id="view-logs" class="view" hidden>
+        <div id="log-key-scope" class="notice" hidden><span id="log-key-name"></span><button class="link" id="log-clear-key">查看全部密钥</button></div>
         <div class="route-controls">
           <input type="search" id="log-search" maxlength="128" placeholder="查找请求 ID、密钥名称、模型、网关或错误" aria-label="搜索请求日志">
           <select id="log-filter" aria-label="筛选请求结果">
@@ -126,6 +128,23 @@
         <div class="view" id="log-list"></div>
       </div>
       <div id="view-keys" class="view" hidden></div>
+      <div id="view-alerts" class="view" hidden>
+        <section class="card">
+          <div class="card-head"><h2>饭碗警告</h2><span id="alert-state"></span></div>
+          <form id="alert-form" class="alert-form" novalidate>
+            <p class="muted">上游故障、回退和流中断会出现在此面板。配置饭碗警告后，服务端尝试推送通知，自动通知间隔至少 5 分钟。仅发送事件类型、状态和请求 ID。</p>
+            <label for="alert-webhook">Webhook 触发链接</label>
+            <input id="alert-webhook" type="password" maxlength="2048" placeholder="粘贴饭碗警告规则中的触发链接" autocomplete="new-password" spellcheck="false">
+            <div class="actions">
+              <button type="submit" class="primary" id="alert-save">保存链接</button>
+              <button type="button" id="alert-test">发送测试</button>
+              <button type="button" id="alert-remove" class="danger">清除链接</button>
+            </div>
+            <p id="alert-delivery" class="muted" role="status"></p>
+          </form>
+        </section>
+        <div id="alert-list"></div>
+      </div>
       <div id="view-routes" class="view" hidden>
         <div class="route-tabs" role="group" aria-label="路由管理">
           <button data-route="models" aria-pressed="true">模型组</button>
@@ -213,6 +232,10 @@
         <label>估算费用 · USD<input type="number" min="0" step="any" data-limit="usd" placeholder="不限"></label>
         <small>并发按在途请求计算，每分钟统计最近 60 秒。每日用量按服务器当地时间午夜重置。留空或 0 表示不限。Token 和费用按已完成的请求判断，可能超出预算。设置费用上限后，缺少定价的模型会被拦截。</small>
       </fieldset>
+      <div id="key-capture-field">
+        <label class="inline-choice"><input type="checkbox" id="key-capture">保留此密钥的对话摘录</label>
+        <small>保留最近的用户文字、回答和上游返回的推理字段。仅管理员可见，最多保留 7 天，全站最多 1,000 条。请先告知密钥使用者。</small>
+      </div>
       <div id="key-reveal" hidden>
         <code id="modal-key"></code>
         <button type="button" id="modal-copy"><i data-icon="copy"></i>复制</button>

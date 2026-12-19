@@ -112,7 +112,7 @@ export class CodingChecks {
 
   // A batch only runs the exact keys confirmed by the operator. It never
   // expands a search again after the catalog or credentials have changed.
-  async runBatch(keys, family, mode = 'coding') {
+  async runBatch(keys, family, mode = 'coding', autoFallback = false) {
     const id = Date.now().toString(36);
     const job = this.batch = { id, family, mode, total: keys.length, completed: 0, passed: 0, failed: 0,
       skipped: 0, requests: 0, running: true, stopping: false, errors: [] };
@@ -134,7 +134,7 @@ export class CodingChecks {
           const count = () => job.requests++;
           result = mode === 'availability'
             ? await this.probe(target, family, count)
-            : await this.run(target, family, false, count);
+            : await this.run(target, family, false, count, Date.now(), autoFallback);
         }
         catch { result = { error: '检测结果保存失败' }; }
         job.completed++;
@@ -239,7 +239,7 @@ export class CodingChecks {
     }
   }
 
-  async run(target, family, scheduled = false, onRequest, started = Date.now()) {
+  async run(target, family, scheduled = false, onRequest, started = Date.now(), autoFallback = false) {
     const key = channel(target, family);
     const router = this.router;
     const providerConfig = router.config.providers[target.provider];
@@ -257,7 +257,8 @@ export class CodingChecks {
       let outcome;
       try {
         outcome = await checkCoding({ ...target, providerConfig }, family,
-          target.timeout_ms ?? providerConfig.timeout_ms ?? router.config.timeout_ms, attempt, onRequest);
+          target.timeout_ms ?? providerConfig.timeout_ms ?? router.config.timeout_ms, attempt, onRequest,
+          last?.tool_mode === 'text', !scheduled && autoFallback);
       } catch (error) {
         outcome = { ...this.get(target, family), error: upstreamProblem(error) };
       }

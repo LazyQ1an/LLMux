@@ -16,8 +16,10 @@ import { mediaPaths, media, supports } from './models.js';
 import { localTools } from './tool-groups.js';
 import { checkpoints, compactStream } from './compaction.js';
 import { createSummarizer, manualRoute, summaryBilling } from './summary.js';
+import { createAlerts } from './alerts.js';
+import { outputCapture, userText } from './request-content.js';
 
-export const VERSION = '0.5.2';
+export const VERSION = '0.6.0';
 const apiHelp = '请使用 OpenAI 兼容接口，Base URL 以 /v1 结尾。GET /v1/models，POST /v1/responses、/v1/responses/compact、/v1/chat/completions、/v1/embeddings、/v1/images/generations、/v1/audio/speech、/v1/audio/transcriptions 或 /v1/rerank。';
 const endpointPaths = /^\/(?:v1\/){0,2}(models|responses(?:\/compact)?|chat\/completions|embeddings|images\/generations|audio\/(?:speech|transcriptions)|rerank)\/?$/;
 const MAX_BODY = 16 * 1024 * 1024;
@@ -135,6 +137,8 @@ export function createApp({ config, configPath, store }) {
   const startedAt = Date.now();
   const pricing = new Pricing(store);
   const summarize = createSummarizer(pricing);
+  const alerts = createAlerts(store);
+  store.pruneContent();
   const refreshPrices = () => pricing.refresh(cfg).catch(() => console.error('Price refresh failed'));
   refreshPrices();
 
@@ -249,15 +253,17 @@ export function createApp({ config, configPath, store }) {
         }
         if (processed.restored) res.setHeader('x-llmux-checkpoint', 'restored');
       }
-      return await relay({ res, url, keyInfo, clientAc, body: processed?.body ?? body, form: parsed.form, model, endpoint, stream, active, ts, quota, received });
+      const capture = keyInfo.capture && (isChat || endpoint === '/responses');
+      return await relay({ res, url, keyInfo, clientAc, body: processed?.body ?? body, form: parsed.form,
+        model, endpoint, stream, active, ts, quota, received, capture, input: capture ? userText(body) : undefined });
     } finally { quota.release?.(); }
   }
 
-  async function relay({ res, url, keyInfo, clientAc, body, form, model, endpoint, stream, active, ts, quota, received }) {
+  async function relay({ res, url, keyInfo, clientAc, body, form, model, endpoint, stream, active, ts, quota, received, capture, input }) {
 
     const trace = [];
     const result = await forwardRequest({
-      trace, form, summarize, keyId: keyInfo.id,
+      trace, form, summarize, capture, keyId: keyInfo.id,
       received,
       router: active,
       priced: quota.limits?.usd ? id => (!mediaPaths.has(endpoint) || endpoint === '/embeddings') && pricing.rate(id) : null,
@@ -286,14 +292,28 @@ export function createApp({ config, configPath, store }) {
     let wait;
 
     const target = result.target ?? result.error?.target;
+    const captured = result.streamCapture ?? (capture && result.payload ? outputCapture() : undefined);
+    if (!result.streamCapture) captured?.collect(result.payload);
     const record = (status, ok, error, usage) => {
       if (trace.length && !ok && !trace.at(-1).reason) trace.at(-1).reason = error;
+      const billing = summaryBilling(summary, usage, mediaPaths.has(endpoint) && endpoint !== '/embeddings'
+        ? null : estimate(pricing.rate(target?.model), usage), ok || Boolean(usage?.total_tokens));
       store.record({
         ...baseRecord, provider: target?.provider ?? summary?.provider, upstream_model: target?.model ?? summary?.model,
         status, ok, error, latency_ms: elapsed(), wait_ms: wait,
-        ...summaryBilling(summary, usage, mediaPaths.has(endpoint) && endpoint !== '/embeddings'
-          ? null : estimate(pricing.rate(target?.model), usage), ok || Boolean(usage?.total_tokens)),
+        ...billing, ...(result.usageIncomplete ? { usage_incomplete: true, cost_usd: null } : {}),
       });
+      if (capture) {
+        const content = captured?.value();
+        const reasoning = content?.reasoning || result.sourceCapture?.value().reasoning;
+        store.saveContent(baseRecord.request_id, keyInfo.id, input, { ...content, reasoning });
+      }
+      const recovered = ok && trace.find(a => !a.summary && !a.local_rejection && a.reason && (a.status == null || a.status >= 500));
+      if (status >= 500 || !ok && status === 200) {
+        alerts.report(baseRecord.request_id, status, error, status === 200 ? 'stream' : 'failure');
+      } else if (recovered) {
+        alerts.report(baseRecord.request_id, recovered.status ?? 502, recovered.reason, 'recovered');
+      }
     };
     if (result.aborted || clientAc.signal.aborted) {
       result.tracking?.end();
@@ -322,7 +342,7 @@ export function createApp({ config, configPath, store }) {
     const success = responseId => {
       if (!firstChunk) wait = elapsed();
       active.success(target.key, result.kind, wait == null ? undefined : result.latency, elapsed(), wait);
-      if (endpoint === '/responses' && !result.bridged && !target.tools && responseId && body.store !== false) {
+      if (endpoint === '/responses' && !result.bridged && !result.textTools && responseId && body.store !== false) {
         store.rememberResponse(keyInfo.id, model, responseId, active.binding(target));
       }
     };
@@ -350,7 +370,7 @@ export function createApp({ config, configPath, store }) {
       }
       if (!res.write(chunk)) await once(res, 'drain', { signal: clientAc.signal });
     };
-    let interrupted = false;
+    let connectionError;
     let bridgeMismatch = false;
     let bridgeInputError = false;
     let idle = false;
@@ -363,35 +383,48 @@ export function createApp({ config, configPath, store }) {
     };
     try {
       await write(firstChunk);
-      arm();
-      for await (const chunk of response.body) {
-        clearTimeout(idleTimer);
-        tap.push(chunk);
-        if (tap.mismatch) break;
-        await write(chunk);
+      if (!tap.terminal) {
         arm();
+        for await (const chunk of response.body) {
+          clearTimeout(idleTimer);
+          tap.push(chunk);
+          if (tap.mismatch) break;
+          await write(chunk);
+          if (tap.terminal) break;
+          arm();
+        }
       }
     } catch (error) {
-      interrupted = true;
+      connectionError = error;
       bridgeMismatch = Boolean(error.mismatch);
       bridgeInputError = result.bridged && INPUT_ERRORS.has(error.apiCode);
       result.cancel();
-    } finally { clearTimeout(idleTimer); result.tracking.end(); }
+    } finally { clearTimeout(idleTimer); result.cancel(); result.tracking.end(); }
     const end = tap.finish();
     if (result.bridgeState?.usage) end.usage = normalizeUsage(result.bridgeState.usage);
     if (tap.mismatch || bridgeMismatch) {
       active.blockMismatch(target);
-      res.destroy();
-      return record(status, false, 'upstream model mismatch', end.usage);
+      res.end('\n\nevent: error\ndata: ' + JSON.stringify({
+        type: 'error', ...jsonError('上游返回模型不匹配。', 'upstream_error', 'model_mismatch'),
+      }) + '\n\n');
+      return record(status, false, '上游返回模型不匹配', end.usage);
     }
     if (clientAc.signal.aborted) return record(499, false, 'client disconnected mid-stream', end.usage);
-    if (interrupted || !end.ok) {
+    if (end.ok && end.needsDelimiter) res.write('\n\n');
+    if (!end.ok && endpoint === '/chat/completions' && tap.chatFinished) {
+      // Some proxies drop the transport after the final Chat choice and before
+      // [DONE]. The generated response is already complete at this point.
+      if (!end.usage.total_tokens) result.usageIncomplete = true;
+      res.write('\n\ndata: [DONE]\n\n');
+    } else if (!end.ok) {
       const reason = idle ? '上游流式响应等待超时' : tap.malformed ? '上游流式响应格式错误' :
-        tap.incomplete ? '模型输出未完成，可能已达生成上限' : tap.problem ?? '上游流式响应中断';
+        tap.incomplete ? '模型输出未完成，可能已达生成上限' : tap.problem ??
+        (connectionError ? upstreamProblem(connectionError) : '上游流式响应中断');
+      if (!end.usage.total_tokens) result.usageIncomplete = true;
       if (!tap.incomplete && !tap.inputError && !bridgeInputError) active.failure(target.key, reason, result.kind);
       if ((!tap.failed || tap.malformed) && !res.destroyed) {
         const event = { type: 'error', ...jsonError('上游网关状态异常，' + reason + '，请重试。', 'upstream_error', 'stream_interrupted') };
-        res.write('\n\ndata: ' + JSON.stringify(event) + '\n\n');
+        res.write('\n\n' + (endpoint === '/responses' ? 'event: error\n' : '') + 'data: ' + JSON.stringify(event) + '\n\n');
       }
       res.end();
       return record(status, false, reason, end.usage);
@@ -405,6 +438,28 @@ export function createApp({ config, configPath, store }) {
     const { pathname } = url;
     const method = req.method;
 
+    if (pathname === '/admin/alerts') {
+      if (method === 'GET') return sendJson(res, 200, alerts.view());
+      if (method === 'PATCH') {
+        const parsed = await readJson(req);
+        if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
+        if (!alerts.configure(parsed.value?.webhook)) {
+          return sendJson(res, 400, jsonError('请输入有效的 https://fwalert.com 触发链接。服务器环境变量配置时，请在服务器更新。'));
+        }
+        return sendJson(res, 200, alerts.view());
+      }
+      if (method === 'POST') {
+        return (await alerts.test()) ? sendJson(res, 200, alerts.view()) :
+          sendJson(res, 502, jsonError('未能送达饭碗警告，请检查触发链接和转发规则。'));
+      }
+    }
+
+    const contentMatch = /^\/admin\/request-content\/([a-f0-9-]{36})$/.exec(pathname);
+    if (method === 'GET' && contentMatch) {
+      const content = store.getContent(contentMatch[1]);
+      return sendJson(res, content ? 200 : 404, content ?? jsonError('没有已保留的对话内容'));
+    }
+
     if (method === 'GET' && pathname === '/admin/keys') {
       return sendJson(res, 200, { keys: store.listKeys(), pricing: pricing.info() });
     }
@@ -417,7 +472,14 @@ export function createApp({ config, configPath, store }) {
       }
       if ('limits' in value && !validLimits(value.limits)) return sendJson(res, 400, jsonError('每日限额格式不正确'));
       const name = value.name?.trim() ?? `key-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}`;
-      return sendJson(res, 201, store.createKey(name, value.limits));
+      if ('capture' in value && typeof value.capture !== 'boolean') return sendJson(res, 400, jsonError('对话记录设置无效'));
+      return sendJson(res, 201, store.createKey(name, value.limits, value.capture));
+    }
+
+    const clearContentMatch = /^\/admin\/keys\/([a-f0-9]{12})\/content$/.exec(pathname);
+    if (method === 'DELETE' && clearContentMatch) {
+      store.clearContent(clearContentMatch[1]);
+      return sendJson(res, 200, { cleared: true });
     }
 
     const keyMatch = /^\/admin\/keys\/([^/]+)$/.exec(pathname);
@@ -427,8 +489,9 @@ export function createApp({ config, configPath, store }) {
         const parsed = await readJson(req);
         if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
         const patch = parsed.value;
-        if (!patch || typeof patch !== 'object' || (!('name' in patch) && !('disabled' in patch) && !('limits' in patch)) ||
+        if (!patch || typeof patch !== 'object' || (!('name' in patch) && !('disabled' in patch) && !('limits' in patch) && !('capture' in patch)) ||
             ('limits' in patch && !validLimits(patch.limits)) ||
+            ('capture' in patch && typeof patch.capture !== 'boolean') ||
             ('disabled' in patch && typeof patch.disabled !== 'boolean') ||
             ('name' in patch && !validName(patch.name))) {
           return sendJson(res, 400, jsonError('请检查密钥名称（1 至 100 个字符）、启用状态或每日限额格式。'));
@@ -546,7 +609,7 @@ export function createApp({ config, configPath, store }) {
       if (mode === 'coding' && !keys.some(k => checks.firstCheck(router.targets.get(k), family))) {
         return sendJson(res, 409, jsonError('仅新渠道可以手动首测，编程复检每天 08:00 启动'));
       }
-      checks.runBatch(keys, family, mode).catch(() => console.error('Batch check failed'));
+      checks.runBatch(keys, family, mode, parsed.value.auto_tools === true).catch(() => console.error('Batch check failed'));
       return sendJson(res, 202, checks.batch);
     }
     if (method === 'POST' && pathname === '/admin/channel') {
@@ -586,7 +649,8 @@ export function createApp({ config, configPath, store }) {
           if (action === 'coding' && !state.first_check) {
             return sendJson(res, 409, jsonError('已首测，请等待 08:00 编程复检。可用性可随时检测'));
           }
-          const task = action === 'coding' ? checks.run(target, family) : checks.probe(target, family);
+          const task = action === 'coding' ? checks.run(target, family, false, undefined, Date.now(), parsed.value.auto_tools === true)
+            : checks.probe(target, family);
           task.catch(() => console.error('Channel check failed'));
           return sendJson(res, 202, { checking: true });
         }
@@ -777,6 +841,7 @@ export function createApp({ config, configPath, store }) {
     await router.coding.daily(now);
   });
   const sampling = setInterval(() => {
+    store.pruneContent();
     if (cfg.probe_minutes && cfg.auto_discover) router.sync(true).catch(() => console.error('Probe failed'));
     refreshPrices();
     router.coding.sample().catch(() => console.error('Scheduled check failed'));

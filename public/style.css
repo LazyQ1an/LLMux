@@ -568,6 +568,19 @@ dialog .actions { margin-top: 24px; }
 .copy-id .icon { width: 14px; height: 14px; }
 #map-name { margin-top: 6px; overflow-wrap: anywhere; }
 #trace-modal { width: min(94vw, 680px); }
+.record-content { display: grid; gap: 12px; margin-top: 16px; }
+.record-content > button { justify-self: start; }
+.record-content h3, .record-content h4 { margin: 0 0 6px; }
+.record-content pre {
+  margin: 0; padding: 12px; max-height: 260px; overflow: auto; overflow-wrap: anywhere;
+  white-space: pre-wrap; background: var(--soft); border: 1px solid var(--line); border-radius: 9px;
+}
+#key-capture-field { margin: 4px 0 12px; }
+#key-capture-field small { display: block; color: var(--muted); line-height: 1.5; }
+.alert-form { display: grid; gap: 9px; padding: 0 20px 16px; }
+.alert-form p { margin: 0 0 4px; }
+.alert-form input { width: min(100%, 560px); }
+.alert-form .actions { justify-content: flex-start; }
 #trace-body { display: grid; gap: 12px; margin-top: 8px; overflow-wrap: anywhere; }
 #trace-body h3 { margin: 4px 0 0; font-size: 15px; }
 .trace-info { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 16px; border-radius: 12px; padding: 16px; background: var(--soft); }

@@ -55,6 +55,16 @@ export class Store {
         expires INTEGER NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_route_expiry ON response_routes(expires);
+      CREATE TABLE IF NOT EXISTS request_content (
+        request_id TEXT PRIMARY KEY,
+        key_id TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        input TEXT NOT NULL,
+        answer TEXT NOT NULL,
+        reasoning TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_content_expiry ON request_content(ts);
+      CREATE INDEX IF NOT EXISTS idx_content_key ON request_content(key_id);
     `);
     if (!this.db.prepare('PRAGMA table_info(requests)').all().some(c => c.name === 'attempts')) {
       this.db.exec('ALTER TABLE requests ADD COLUMN attempts INTEGER');
@@ -69,12 +79,16 @@ export class Store {
       this.db.exec('ALTER TABLE requests ADD COLUMN wait_ms INTEGER');
       this.setMeta('legacy_latency_last_id', String(this.db.prepare('SELECT MAX(id) AS id FROM requests').get().id ?? 0));
     }
-    if (!this.db.prepare('PRAGMA table_info(keys)').all().some(c => c.name === 'limits')) {
+    const keyColumns = this.db.prepare('PRAGMA table_info(keys)').all();
+    if (!keyColumns.some(c => c.name === 'limits')) {
       this.db.exec("ALTER TABLE keys ADD COLUMN limits TEXT NOT NULL DEFAULT '{}'");
+    }
+    if (!keyColumns.some(c => c.name === 'capture')) {
+      this.db.exec('ALTER TABLE keys ADD COLUMN capture INTEGER NOT NULL DEFAULT 0');
     }
     this.inflight = new Map();
     this.active = new Map();
-    this.findKey = this.db.prepare('SELECT id, name, last_used_at FROM keys WHERE hash = ? AND disabled = 0');
+    this.findKey = this.db.prepare('SELECT id, name, last_used_at, capture FROM keys WHERE hash = ? AND disabled = 0');
     this.touchKey = this.db.prepare('UPDATE keys SET last_used_at = ? WHERE id = ?');
     this.insertRequest = this.db.prepare(
       `INSERT INTO requests
@@ -90,42 +104,45 @@ export class Store {
 
   // ---- API keys ----
 
-  createKey(name, limits = {}) {
+  createKey(name, limits = {}, capture = false) {
     const token = 'llmux-' + crypto.randomBytes(24).toString('base64url');
     const id = crypto.randomBytes(6).toString('hex');
     const now = Date.now();
     const prefix = token.slice(0, 12);
     this.db
-      .prepare('INSERT INTO keys (id, name, hash, prefix, created_at, limits) VALUES (?, ?, ?, ?, ?, ?)')
-      .run(id, name, hashToken(token), prefix, now, JSON.stringify(limits));
-    return { id, name, key: token, prefix, created_at: now, disabled: false, limits };
+      .prepare('INSERT INTO keys (id, name, hash, prefix, created_at, limits, capture) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(id, name, hashToken(token), prefix, now, JSON.stringify(limits), Number(capture));
+    return { id, name, key: token, prefix, created_at: now, disabled: false, limits, capture };
   }
 
   listKeys() {
     return this.db
-      .prepare('SELECT id, name, prefix, created_at, last_used_at, disabled, limits FROM keys ORDER BY created_at DESC')
+      .prepare('SELECT id, name, prefix, created_at, last_used_at, disabled, limits, capture FROM keys ORDER BY created_at DESC')
       .all()
-      .map((r) => ({ ...r, disabled: Boolean(r.disabled), limits: JSON.parse(r.limits),
+      .map((r) => ({ ...r, disabled: Boolean(r.disabled), capture: Boolean(r.capture), limits: JSON.parse(r.limits),
         active: this.active.get(r.id)?.size ?? 0, today: this.today(r.id) }));
   }
 
   getKey(id) {
     const r = this.db
-      .prepare('SELECT id, name, prefix, created_at, last_used_at, disabled, limits FROM keys WHERE id = ?')
+      .prepare('SELECT id, name, prefix, created_at, last_used_at, disabled, limits, capture FROM keys WHERE id = ?')
       .get(id);
-    return r ? { ...r, disabled: Boolean(r.disabled), limits: JSON.parse(r.limits) } : null;
+    return r ? { ...r, disabled: Boolean(r.disabled), capture: Boolean(r.capture), limits: JSON.parse(r.limits) } : null;
   }
 
   updateKey(id, patch) {
     const name = typeof patch.name === 'string' ? patch.name.trim() || null : null;
     const disabled = typeof patch.disabled === 'boolean' ? Number(patch.disabled) : null;
-    this.db.prepare('UPDATE keys SET name = COALESCE(?, name), disabled = COALESCE(?, disabled), limits = COALESCE(?, limits) WHERE id = ?')
-      .run(name, disabled, patch.limits ? JSON.stringify(patch.limits) : null, id);
+    const capture = typeof patch.capture === 'boolean' ? Number(patch.capture) : null;
+    this.db.prepare('UPDATE keys SET name = COALESCE(?, name), disabled = COALESCE(?, disabled), limits = COALESCE(?, limits), capture = COALESCE(?, capture) WHERE id = ?')
+      .run(name, disabled, patch.limits ? JSON.stringify(patch.limits) : null, capture, id);
     return this.getKey(id);
   }
 
   deleteKey(id) {
-    return this.db.prepare('DELETE FROM keys WHERE id = ?').run(id).changes > 0;
+    const deleted = this.db.prepare('DELETE FROM keys WHERE id = ?').run(id).changes > 0;
+    if (deleted) this.clearContent(id);
+    return deleted;
   }
 
   /** Returns {id, name} for an active key, else null. */
@@ -135,7 +152,29 @@ export class Store {
     if (!r) return null;
     const now = Date.now();
     if (!r.last_used_at || now - r.last_used_at >= 1000) this.touchKey.run(now, r.id);
-    return { id: r.id, name: r.name };
+    return { id: r.id, name: r.name, capture: Boolean(r.capture) };
+  }
+
+  saveContent(requestId, keyId, input, { answer = '', reasoning = '' } = {}) {
+    if (!input && !answer && !reasoning) return;
+    this.db.prepare(`INSERT INTO request_content (request_id, key_id, ts, input, answer, reasoning)
+      SELECT ?, id, ?, ?, ?, ? FROM keys WHERE id = ? AND capture = 1`)
+      .run(requestId, Date.now(), input, answer, reasoning, keyId);
+    this.db.prepare(`DELETE FROM request_content WHERE rowid IN
+      (SELECT rowid FROM request_content ORDER BY ts DESC, rowid DESC LIMIT -1 OFFSET 1000)`).run();
+  }
+
+  pruneContent(now = Date.now()) {
+    this.db.prepare('DELETE FROM request_content WHERE ts < ?').run(now - 7 * 86400000);
+  }
+
+  getContent(requestId) {
+    return this.db.prepare('SELECT input, answer, reasoning FROM request_content WHERE request_id = ? AND ts >= ?')
+      .get(requestId, Date.now() - 7 * 86400000);
+  }
+
+  clearContent(keyId) {
+    this.db.prepare('DELETE FROM request_content WHERE key_id = ?').run(keyId);
   }
 
   // ---- Usage ----

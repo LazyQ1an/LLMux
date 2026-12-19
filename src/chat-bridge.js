@@ -169,6 +169,7 @@ async function* deltas(response, target, state) {
         ['failed', 'cancelled'].includes(r?.status)) {
       throw Object.assign(new Error('API error'), { apiCode: problemCode(event) });
     }
+    state.capture?.event(event);
     const i = event.output_index ?? 0;
     const key = i + ':' + (event.content_index ?? 0);
     switch (event.type) {

@@ -47,6 +47,7 @@ const builtins = new Map([
 ]);
 
 export const localTools = [...builtins.keys()];
+export const automaticTools = { client: [], server: localTools, auto: true };
 
 function definition(tool) {
   const fn = tool?.function ?? tool;
@@ -129,7 +130,12 @@ export function prepareTools(group, body, chat) {
     }
   }
   if (pending.size) invalid('请提供历史工具调用对应的结果');
-  const messages = input.map(history);
+  const messages = input.filter(item => !group.auto || item?.type !== 'reasoning').map(history);
+  if (!messages.length) invalid('请提供完整的文本对话');
+  if (group.auto) {
+    const declared = new Set((request.tools ?? []).map(item => item?.function?.name ?? item?.name));
+    group = { ...group, server: group.server.filter(name => !declared.has(name)) };
+  }
   const functions = new Map(group.client.map(fn => [fn.name, fn]));
   const names = new Set();
   for (const item of request.tools ?? []) {

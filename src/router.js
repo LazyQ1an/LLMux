@@ -98,6 +98,9 @@ export class Router {
 
   has(model) { return this.groups.has(model); }
   binding(t) { return hashToken(JSON.stringify([this.sources.get(t.provider).id, t.model])); }
+  usesTextTools(t, kind) {
+    return Boolean(t.tools || this.coding.get(t, familyOf(kind))?.tool_mode === 'text');
+  }
   modelIds() { return [...this.groups.keys()]; }
 
   providers() {

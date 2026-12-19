@@ -74,9 +74,10 @@ export function responsesToChat(body) {
   return out;
 }
 
-export async function responsesReply(source, target, client) {
+export async function responsesReply(source, target, client, capture) {
   const data = await readUpstreamJSON(source, 16 * 1024 * 1024);
   if (!matchesModel(target, data.model)) throw Object.assign(new Error('Model mismatch'), { mismatch: true });
+  capture?.collect(data);
   const choice = data.choices?.[0];
   const msg = choice?.message;
   const output = [];

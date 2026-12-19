@@ -17,13 +17,14 @@ export function failedBeforeSend(error) {
 export function upstreamProblem(error) {
   if (/^HTTP [1-5]\d{2}$/.test(error?.message)) return error.message;
   if (error?.name === 'TimeoutError') return '请求超时';
-  const code = error?.cause?.code;
+  const code = error?.cause?.code ?? error?.code;
+  if (code === 'ERR_HTTP2_STREAM_ERROR' || code === 'ERR_HTTP2_GOAWAY_SESSION') return '上游 HTTP/2 流中断';
   if (['CERT_HAS_EXPIRED', 'CERT_NOT_YET_VALID'].includes(code)) return '上游 TLS 证书不在有效期内';
   if (['ERR_TLS_CERT_ALTNAME_INVALID', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'SELF_SIGNED_CERT_IN_CHAIN',
     'DEPTH_ZERO_SELF_SIGNED_CERT', 'UNABLE_TO_GET_ISSUER_CERT_LOCALLY'].includes(code)) return '上游 TLS 证书校验失败';
   if (['UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT'].includes(code)) return '等待上游响应超时';
   if (code === 'UND_ERR_RES_CONTENT_LENGTH_MISMATCH') return '上游响应长度不符';
-  if (code === 'ETIMEDOUT' && error.cause.syscall === 'read') return '等待上游响应超时';
+  if (code === 'ETIMEDOUT' && (error.cause ?? error).syscall === 'read') return '等待上游响应超时';
   if (['ETIMEDOUT', 'UND_ERR_CONNECT_TIMEOUT'].includes(code)) return '连接超时';
   if (['ENOTFOUND', 'EAI_AGAIN'].includes(code)) return '域名解析失败';
   if (['ECONNRESET', 'UND_ERR_SOCKET'].includes(code)) return '连接中断';
@@ -60,6 +61,7 @@ export function apiProblem(code) {
     case 'content_filter': return '上游内容策略拒绝了本次请求';
     case 'model_unavailable': return '上游当前无法提供该模型';
     case 'server_error': return '上游服务内部错误';
+    case 'upstream_stream_failed': return '上游 HTTP/2 流中断';
   }
 }
 
@@ -67,13 +69,14 @@ export function apiProblem(code) {
 export function problemCode(data, status) {
   const err = data?.error ?? data?.response?.error ?? data;
   const code = err?.code ?? err?.type;
-  if (apiProblem(code) && code !== 'invalid_request_error') return code;
   const message = (typeof err === 'string' ? err : typeof err?.message === 'string' ? err.message : '').slice(0, 2048);
+  if (/HTTP\/2.{0,50}(?:stream failed|stream error|reset)|\b(?:RST_STREAM|GOAWAY)\b/i.test(message)) return 'upstream_stream_failed';
+  if (apiProblem(code) && code !== 'invalid_request_error') return code;
   if (status === 413 || /context (?:length|window)|too many (?:input )?tokens|input (?:is )?too long|上下文.{0,8}(超|长)/i.test(message)) return 'context_length_exceeded';
   if (/no tool (?:call|output)|missing.{0,20}tool_call_id|tool.{0,16}must be followed/i.test(message)) return 'invalid_tool_history';
   if (/previous_response_id.{0,50}(?:not found|does not exist)/i.test(message)) return 'previous_response_not_found';
   if (/content[_ ](?:filter|policy)|safety policy/i.test(message)) return 'content_filter';
-  if (/(?:tools?|function calling).{0,30}(?:not supported|unsupported)|(?:does not support|unsupported).{0,30}(?:tools?|function calling)/i.test(message)) return 'unsupported_tool';
+  if (/(?:\btools?\b|tool_choice|function calling).{0,32}(?:not supported|unsupported)|(?:does not support|unsupported).{0,32}(?:\btools?\b|tool_choice|function calling)|不支持(?:工具|函数)调用/i.test(message)) return 'unsupported_tool';
   if (/unsupported (?:parameter|value|argument)|unknown parameter|unrecognized request argument|is not supported with this model/i.test(message)) return 'unsupported_parameter';
   if (/no available channel|model.{0,30}(?:not found|not available)|无可用渠道|模型不存在/i.test(message)) return 'model_unavailable';
   return apiProblem(code) ? code : undefined;
@@ -106,7 +109,13 @@ async function upstreamJSON(provider, path, body, timeout) {
     redirect: 'error',
   });
   if (!res.ok) {
-    await res.body?.cancel();
+    if (res.status === 400 || res.status === 422) {
+      try { await readUpstreamJSON(res, 64 * 1024); }
+      catch (error) {
+        if (error.apiCode === 'unsupported_tool' || error.apiCode === 'upstream_stream_failed') throw error;
+      }
+    }
+    if (!res.bodyUsed) await res.body?.cancel();
     throw new Error('HTTP ' + res.status);
   }
   return readUpstreamJSON(res, body ? 1024 * 1024 : 8 * 1024 * 1024);
@@ -236,9 +245,10 @@ export async function checkQuality(target, timeout) {
   };
 }
 
-/** Two synthetic turns. Never execute a model-supplied tool or pass user data. */
-export async function checkCoding(target, family, timeout, attempt = { request_count: 0 }, onRequest) {
+/** Two synthetic turns with an optional, explicitly authorized compatibility attempt. */
+export async function checkCoding(target, family, timeout, attempt = { request_count: 0 }, onRequest, textTools = false, autoFallback = false) {
   const responses = family === 'responses';
+  let adapted = textTools;
   const call = async (input, force) => {
     const fn = {
       name: 'read_symbol', description: 'Look up a symbol in the example project.',
@@ -247,19 +257,21 @@ export async function checkCoding(target, family, timeout, attempt = { request_c
     };
     const tool = responses ? { type: 'function', ...fn } : { type: 'function', function: fn };
     const choice = responses ? { type: 'function', name: fn.name } : { type: 'function', function: { name: fn.name } };
-    attempt.request_count++;
-    onRequest?.();
-    const send = body => upstreamJSON(target.providerConfig, responses ? '/responses' : '/chat/completions', body, timeout);
+    const send = body => {
+      attempt.request_count++;
+      onRequest?.();
+      return upstreamJSON(target.providerConfig, responses ? '/responses' : '/chat/completions', body, timeout);
+    };
     const request = {
       model: target.model, tools: [tool], tool_choice: force ? choice : 'none',
       ...(responses ? { input, stream: true, store: false, max_output_tokens: 1024 }
         : { messages: input, stream: false, max_completion_tokens: 1024 }),
     };
-    if (!target.tools) return send(request);
-    const { prepareTools, runTools } = await import('./tool-groups.js');
+    if (!adapted && !target.tools) return send(request);
+    const { automaticTools, prepareTools, runTools } = await import('./tool-groups.js');
     const { chatResponse } = await import('./chat-bridge.js');
     // Test the same text-only adapter. No configured tool can run during a check.
-    const plan = prepareTools({ ...target.tools, client: [], server: [] }, request, !responses);
+    const plan = prepareTools({ ...(target.tools ?? automaticTools), client: [], server: [] }, request, !responses);
     const data = await runTools(plan, target, responses, send);
     return responses ? data : (await chatResponse(Response.json(data), target, request, {})).json();
   };
@@ -277,6 +289,7 @@ export async function checkCoding(target, family, timeout, attempt = { request_c
   const result = (status, reason) => ({
     status, reason, checked_at: Date.now(), context_chars: input[0].content.length,
     latency_ms: Math.round((performance.now() - start) / attempt.request_count),
+    ...(adapted ? { tool_mode: 'text' } : {}),
   });
   const verify = output => {
     if (output?.error || output?.status === 'failed') throw new Error('API error');
@@ -294,12 +307,22 @@ export async function checkCoding(target, family, timeout, attempt = { request_c
       throw e;
     }
   };
-  const first = await checkTurn(input, true);
-  if (first?.verdict && target.tools) return first.verdict;
+  let first;
+  try { first = await checkTurn(input, true); }
+  catch (error) {
+    if (!autoFallback || adapted || target.tools || error.apiCode !== 'unsupported_tool') throw error;
+    adapted = true;
+  }
+  const toolCalls = data => responses ? data.output?.filter(item => item.type === 'function_call') : data.choices?.[0]?.message?.tool_calls;
+  if (autoFallback && !adapted && !target.tools && !first?.verdict && !verify(first) && !toolCalls(first)?.length &&
+      (responses ? first.output?.some(item => item.type === 'message' && item.content?.some(part => part.type === 'output_text' && part.text))
+        : first.choices?.[0]?.message?.content)) adapted = true;
+  if (adapted && !textTools) first = await checkTurn(input, true);
+  if (first?.verdict) return first.verdict;
   const issue = verify(first);
   if (issue) return issue;
   const message = first.choices?.[0]?.message;
-  const calls = responses ? first.output?.filter(item => item.type === 'function_call') : message?.tool_calls;
+  const calls = toolCalls(first);
   const tool = calls?.[0];
   const fn = responses ? tool : tool?.function;
   const id = responses ? tool?.call_id : tool?.id;
@@ -312,7 +335,7 @@ export async function checkCoding(target, family, timeout, attempt = { request_c
     ? [...input, ...first.output, { type: 'function_call_output', call_id: id, output: code }]
     : [...input, message, { role: 'tool', tool_call_id: id, content: code }];
   const second = await checkTurn(next, false);
-  if (second?.verdict && target.tools) return second.verdict;
+  if (second?.verdict) return second.verdict;
   const secondIssue = verify(second);
   if (secondIssue) return secondIssue;
   const text = responses
