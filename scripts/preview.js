@@ -4,6 +4,7 @@ import http from 'node:http';
 import { normalizeConfig } from '../src/config.js';
 import { Store } from '../src/db.js';
 import { createApp } from '../src/server.js';
+import { targetId } from '../src/latency.js';
 
 const ui = new URL('../public/', import.meta.url);
 const store = new Store(':memory:');
@@ -35,9 +36,9 @@ for (const [i, t] of [...app.router.targets.values()].entries()) {
   const sample = () => {
     if (i === 5) return app.router.success(key, 'embeddings', 245);
     app.router.success(key, 'chat', [368, 216, 137, 512, 619][i]);
-    app.router.success(key, 'chat_stream', 85 + i * 37);
+    app.router.success(key, 'chat_stream', 85 + i * 37, 1120 + i * 25);
     app.router.success(key, 'responses', 401 + i * 29);
-    app.router.success(key, 'responses_stream', 161 + i * 18);
+    app.router.success(key, 'responses_stream', 161 + i * 18, 1230 + i * 36);
   };
   sample();
   setInterval(sample, 5 * 60_000).unref();
@@ -60,7 +61,7 @@ app.router.sync = async () => {
   }
 };
 app.router.coding.run = async (target, family, scheduled, onRequest) => {
-  const key = family + ':' + target.provider + '/' + target.model;
+  const key = family + ':' + targetId(target);
   app.router.coding.pending.add(key);
   for (let turn = 0; turn < 2; turn++) {
     onRequest?.();
@@ -74,7 +75,7 @@ app.router.coding.run = async (target, family, scheduled, onRequest) => {
 };
 app.router.coding.probe = async (target, family, onRequest) => {
   const checks = app.router.coding;
-  const key = family + ':' + target.provider + '/' + target.model;
+  const key = family + ':' + targetId(target);
   const delay = new Promise(resolve => setTimeout(resolve, 600));
   checks.probing.set(key, delay);
   onRequest?.();
@@ -110,6 +111,7 @@ for (let d = 0; d < 30; d++) {
     store.record({
       ts, key_id: key.id, key_name: key.name, model,
       cost_usd: ok ? (input + 3 * output) / 1e6 : null, ok, latency_ms: 210 + i * 31 % 620, prompt_tokens: input,
+      wait_ms: !ok ? null : !embed && i % 3 === 0 ? 110 + i % 90 : 210 + i * 31 % 620,
       status: ok ? 200 : 503, provider: model === 'gpt-4o-mini' && i % 9 ? 'east' : 'openai',
       upstream_model: model, endpoint: embed ? '/v1/embeddings' : '/v1/chat/completions',
       stream: !embed && i % 3 === 0, attempts: model === 'gpt-4o-mini' && i % 9 === 0 ? 2 : 1,

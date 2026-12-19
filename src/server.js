@@ -7,13 +7,14 @@ import { fileURLToPath } from 'node:url';
 import { loadConfig } from './config.js';
 import { Router } from './router.js';
 import { familyOf, scheduleMorning } from './coding.js';
-import { withProviderKeys, saveProviderKey } from './provider-keys.js';
+import { withProviderKeys, saveProviderKey, changeProvider } from './provider-keys.js';
 import { forwardRequest, errorBody, normalizeUsage } from './proxy.js';
 
 import { Pricing, estimate } from './pricing.js';
 import { upstreamProblem } from './channels.js';
+import { localTools } from './tool-groups.js';
 
-export const VERSION = '0.3.3';
+export const VERSION = '0.4.0';
 const apiHelp = '请使用 OpenAI 兼容接口，Base URL 以 /v1 结尾。GET /v1/models，POST /v1/responses、/v1/chat/completions 或 /v1/embeddings。';
 const endpointPaths = /^\/(?:v1\/){0,2}(models|responses|chat\/completions|embeddings)\/?$/;
 const MAX_BODY = 16 * 1024 * 1024;
@@ -119,7 +120,7 @@ export function createApp({ config, configPath, store }) {
   let cfg = configPath ? withProviderKeys({ ...config, providers: structuredClone(config.providers) }) : config;
   const adminKey = resolveAdminKey(cfg);
   let router = new Router(cfg, store);
-  let ready = cfg.auto_discover ? router.sync() : Promise.resolve();
+  let ready = cfg.auto_discover ? router.sync(false, { automatic: true }) : Promise.resolve();
   const startedAt = Date.now();
   const pricing = new Pricing(store);
   const refreshPrices = () => pricing.refresh(cfg).catch(() => console.error('Price refresh failed'));
@@ -130,24 +131,26 @@ export function createApp({ config, configPath, store }) {
     return c.batch?.running || c.dailyRunning || c.pending.size || c.probing.size;
   }
 
-  function reload() {
+  function reload(change) {
     if (checking()) throw new Error('请等待当前检测结束');
-    const next = withProviderKeys(loadConfig(configPath));
+    const next = withProviderKeys(loadConfig(configPath), change?.keys);
     if (next.db !== cfg.db) {
       throw new Error(`db path cannot change on reload (configured: ${next.db})`);
     }
     if (next.host !== cfg.host || next.port !== cfg.port) throw new Error('restart to change host or port');
     const nextKey = resolveAdminKey(next);
     const nextRouter = new Router(next, store, router);
+    change?.commit();
     router.retired = true;
     cfg = next;
     router = nextRouter;
-    ready = next.auto_discover ? router.sync() : Promise.resolve();
+    ready = next.auto_discover ? router.sync(false, { automatic: true, provider: change?.name }) : Promise.resolve();
     Object.assign(adminKey, { file: undefined }, nextKey);
     return next;
   }
 
   async function handleInference(req, res, url, keyInfo) {
+    const received = performance.now();
     const parsed = await readJson(req);
     if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
     const body = parsed.value;
@@ -179,17 +182,18 @@ export function createApp({ config, configPath, store }) {
     const quota = store.reserve(keyInfo.id, ts);
     if (quota.error) return sendJson(res, 429, jsonError(quota.error, 'insufficient_quota', 'daily_limit'));
     try {
-      return await relay({ res, url, keyInfo, body, model, endpoint, stream, active, ts, quota });
+      return await relay({ res, url, keyInfo, body, model, endpoint, stream, active, ts, quota, received });
     } finally { quota.release?.(); }
   }
 
-  async function relay({ res, url, keyInfo, body, model, endpoint, stream, active, ts, quota }) {
+  async function relay({ res, url, keyInfo, body, model, endpoint, stream, active, ts, quota, received }) {
     const clientAc = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) clientAc.abort();
     });
 
     const result = await forwardRequest({
+      received,
       router: active,
       priced: quota.limits?.usd ? id => pricing.rate(id) : null,
       binding: endpoint === '/responses' && body.previous_response_id != null
@@ -210,14 +214,19 @@ export function createApp({ config, configPath, store }) {
       stream,
       attempts: result.attempts,
     };
-    const elapsed = () => Date.now() - ts;
+    const elapsed = () => Math.round(performance.now() - received);
+    let wait;
 
     const target = result.target ?? result.error?.target;
     const record = (status, ok, error, usage) => store.record({
       ...baseRecord, provider: target?.provider, upstream_model: target?.model,
-      status, ok, error, latency_ms: elapsed(), ...usage, cost_usd: estimate(pricing.rate(target?.model), usage),
+      status, ok, error, latency_ms: elapsed(), wait_ms: wait, ...usage, cost_usd: estimate(pricing.rate(target?.model), usage),
     });
-    if (result.aborted || clientAc.signal.aborted) return record(499, false, 'client disconnected');
+    if (result.aborted || clientAc.signal.aborted) {
+      result.tracking?.end();
+      result.cancel?.();
+      return record(499, false, 'client disconnected');
+    }
 
     const linkHeaders = { 'x-llmux-attempts': String(result.attempts) };
     if (result.bridged) linkHeaders['x-llmux-upstream-api'] = 'responses';
@@ -237,8 +246,9 @@ export function createApp({ config, configPath, store }) {
     const { response, buffer, firstChunk } = result;
     const { status, ok } = response;
     const success = responseId => {
-      active.success(target.key, result.kind, result.latency);
-      if (endpoint === '/responses' && responseId && body.store !== false) {
+      if (!firstChunk) wait = elapsed();
+      active.success(target.key, result.kind, wait == null ? undefined : result.latency, elapsed(), wait);
+      if (endpoint === '/responses' && !target.tools && responseId && body.store !== false) {
         store.rememberResponse(keyInfo.id, model, responseId, active.binding(target));
       }
     };
@@ -259,6 +269,11 @@ export function createApp({ config, configPath, store }) {
     });
     const { tap } = result;
     const write = async chunk => {
+      if (wait == null && tap.output && !tap.mismatch) {
+        wait = elapsed();
+        result.latency = performance.now() - result.started;
+        result.tracking.first(result.kind, wait);
+      }
       if (!res.write(chunk)) await once(res, 'drain', { signal: clientAc.signal });
     };
     let interrupted = false;
@@ -287,7 +302,7 @@ export function createApp({ config, configPath, store }) {
       bridgeMismatch = Boolean(error.mismatch);
       bridgeInputError = result.bridged && ['unsupported_parameter', 'invalid_request_error', 'context_length_exceeded', 'invalid_value'].includes(error.apiCode);
       result.cancel();
-    } finally { clearTimeout(idleTimer); }
+    } finally { clearTimeout(idleTimer); result.tracking.end(); }
     const end = tap.finish();
     if (result.bridgeState?.usage) end.usage = normalizeUsage(result.bridgeState.usage);
     if (tap.mismatch || bridgeMismatch) {
@@ -367,7 +382,35 @@ export function createApp({ config, configPath, store }) {
         probe_minutes: cfg.probe_minutes, pricing: pricing.info(), api_base: cfg.api_base, batch: router.coding.batch,
         require_coding: cfg.require_coding, kind, check_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         daily_running: Boolean(router.coding.dailyRunning),
+        tool_groups: [...router.toolGroups.values()], local_tools: localTools,
       });
+    }
+    if (method === 'POST' && pathname === '/admin/tool-groups') {
+      const parsed = await readJson(req);
+      if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
+      if (checking()) return sendJson(res, 409, jsonError('请等待当前检测结束'));
+      try {
+        router.configureTools(parsed.value);
+        return sendJson(res, 200, { saved: true });
+      } catch (e) {
+        return sendJson(res, 400, jsonError(e.toolInput || /^找不到工具组|^请选择保存|^最多可配置/.test(e.message)
+          ? e.message : '保存工具组失败，请检查配置'));
+      }
+    }
+    if (method === 'POST' && pathname === '/admin/providers') {
+      if (!configPath) return sendJson(res, 400, jsonError('预览模式不保存真实网关，请在正式面板添加'));
+      const parsed = await readJson(req);
+      if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
+      if (checking()) return sendJson(res, 409, jsonError('请等待当前检测结束'));
+      try {
+        const change = changeProvider(cfg, parsed.value);
+        reload(change);
+        await ready;
+        const { name, action } = parsed.value;
+        return sendJson(res, 200, { saved: true, deleted: action === 'delete', provider: router.providers()[name] });
+      } catch (e) {
+        return sendJson(res, e.validation ? 400 : 500, jsonError(e.validation ? e.message : '网关配置更新失败，请检查配置文件和存储权限'));
+      }
     }
     if (method === 'POST' && pathname === '/admin/provider-key' && configPath) {
       const parsed = await readJson(req);
@@ -379,8 +422,7 @@ export function createApp({ config, configPath, store }) {
       }
       try {
         if (checking()) return sendJson(res, 409, jsonError('请等待当前检测结束'));
-        saveProviderKey(cfg, provider, key);
-        reload();
+        reload(saveProviderKey(cfg, provider, key));
         await ready;
         return sendJson(res, 200, { saved: true, provider: router.providers()[provider] });
       } catch {
@@ -421,6 +463,7 @@ export function createApp({ config, configPath, store }) {
       const { key, action } = parsed.value ?? {};
       const target = router.targets.get(key);
       if (!target) return sendJson(res, 404, jsonError('unknown target'));
+      if (router.quality(target).inherited) return sendJson(res, 409, jsonError('请先处理原模型组的停用或隔离状态'));
       if (['coding', 'availability', 'sample_on', 'sample_off', 'book', 'unbook'].includes(action)) {
         const kind = parsed.value.kind ?? 'chat';
         if (!['chat', 'chat_stream', 'responses', 'responses_stream'].includes(kind)) {
@@ -459,7 +502,7 @@ export function createApp({ config, configPath, store }) {
         return sendJson(res, 200, { sampling: enabled });
       }
       if (action === 'check') {
-        if (cfg.require_coding) return sendJson(res, 400, jsonError('编程模式仅支持编程首测和每日复检'));
+        if (cfg.require_coding || target.tools) return sendJson(res, 400, jsonError('编程模式仅支持编程首测和每日复检'));
         try {
           return sendJson(res, 200, await router.check(target));
         } catch (e) {

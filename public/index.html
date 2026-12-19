@@ -117,10 +117,12 @@
       <div id="view-routes" class="view" hidden>
         <div class="route-tabs" role="group" aria-label="路由管理">
           <button data-route="models" aria-pressed="true">模型组</button>
+          <button data-route="tools" aria-pressed="false">工具组</button>
           <button data-route="providers" aria-pressed="false">上游网关</button>
           <button data-route="checks" aria-pressed="false">巡检与恢复</button>
         </div>
         <div id="upstreams" hidden></div>
+        <div id="tool-groups" class="view" hidden></div>
         <div id="batch-status" class="card" hidden aria-live="polite"></div>
         <div class="route-controls" id="route-controls">
           <button id="route-back" hidden>← 返回列表</button>
@@ -178,6 +180,10 @@
     <form id="provider-form" novalidate>
       <h2 id="provider-title"></h2>
       <p id="provider-url" class="muted"></p>
+      <div id="provider-fields" class="form-grid" hidden>
+        <label>网关名称<input id="provider-name" maxlength="63" placeholder="例如 gateway-east" autocomplete="off"></label>
+        <label>Base URL<input id="provider-address" type="url" autocomplete="off" placeholder="https://gateway.example/v1"></label>
+      </div>
       <label>上游 API Key
         <input id="provider-secret" type="password" autocomplete="new-password" spellcheck="false" maxlength="4096" required placeholder="粘贴上游密钥">
       </label>
@@ -187,6 +193,35 @@
         <button id="provider-remove" type="button" class="danger">清除</button>
         <button id="provider-close" type="button">取消</button>
         <button class="primary" type="submit">保存</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="tools-modal" class="card" aria-labelledby="tools-title">
+    <form id="tools-form" novalidate>
+      <h2 id="tools-title">新建工具组</h2>
+      <p class="muted">通过文本协议接入缺少原生工具的模型。原模型组保持独立。</p>
+      <div class="form-grid">
+        <div class="form-pair">
+          <label>模型 ID<input id="tools-name" placeholder="tools/my-coder" maxlength="102" spellcheck="false"></label>
+          <label>基础模型组<select id="tools-base"></select></label>
+        </div>
+        <label>附加提示词<textarea rows="3" maxlength="8000" id="tools-prompt" placeholder="例如，修改代码前先读取相关文件。请勿填写密钥。"></textarea></label>
+        <label class="inline-choice"><input type="checkbox" id="tools-force">新一轮对话必须先调用一个工具</label>
+        <fieldset><legend>由 LLMux 执行</legend>
+          <div class="form-pair" id="tools-local"></div>
+          <small>每轮最多执行一次，再向同一上游请求最终回复，可能多计一次费用。</small>
+        </fieldset>
+        <details id="tools-extra">
+          <summary>客户端工具 · 自动读取，按需补充定义</summary>
+          <p>客户端随请求提供的函数会自动注入，同名定义以客户端为准。补充的函数需要客户端有对应实现。</p>
+          <textarea id="tools-client" rows="6" spellcheck="false" aria-label="补充客户端函数定义" placeholder='[{"name":"read_file","parameters":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]'></textarea>
+        </details>
+        <small>工具组会缓存本轮完整输出后再返回。保存不调用模型，配置变更后需单独通过编程质检。</small>
+      </div>
+      <p id="tools-error" class="error" role="alert"></p>
+      <div class="actions">
+        <button type="button" id="tools-close">取消</button>
+        <button class="primary" type="submit" id="tools-submit">保存工具组</button>
       </div>
     </form>
   </dialog>

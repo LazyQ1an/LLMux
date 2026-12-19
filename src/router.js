@@ -2,8 +2,8 @@ import { hashToken } from './db.js';
 import { listModels, checkQuality, upstreamProblem } from './channels.js';
 import { CodingChecks, familyOf } from './coding.js';
 
-const SAMPLE_TTL = 10 * 60_000;
-const targetId = t => t.provider + '/' + t.model;
+import { Latency, SAMPLE_TTL, targetId } from './latency.js';
+import { profile } from './tool-groups.js';
 
 export class Router {
   constructor(config, store, previous) {
@@ -21,9 +21,30 @@ export class Router {
       const prior = previous?.sources.get(name);
       const controls = prior?.qualityId === qualityId ? prior.controls
         : new Map(JSON.parse(store?.getMeta('quality:' + qualityId) ?? '[]'));
-      this.sources.set(name, { id, qualityId, catalog, controls });
+      this.sources.set(name, { ...(prior?.id === id ? prior : {}), id, qualityId, catalog, controls });
     }
     this.coding = new CodingChecks(this);
+    this.latency = new Latency(this);
+    this.toolGroups = new Map(JSON.parse(store?.getMeta('tool_groups') ?? '[]').map(p => [p.name, p]));
+    this.rebuild();
+  }
+
+  configureTools(input) {
+    const name = input?.name;
+    const groups = new Map(this.toolGroups);
+    if (input?.action === 'delete') {
+      if (!groups.delete(name)) throw new Error('找不到工具组');
+    } else {
+      if (input?.action !== 'save') throw new Error('请选择保存或删除');
+      const value = profile(input, this);
+      if (!groups.has(name) && groups.size >= 100) throw new Error('最多可配置 100 个工具组');
+      groups.set(name, value);
+    }
+    this.store?.setMeta('tool_groups', JSON.stringify([...groups.values()]));
+    if (this.toolGroups.get(name)?.revision !== groups.get(name)?.revision) {
+      for (const t of this.groups.get(name) ?? []) if (t.tools) this.state.delete(targetId(t));
+    }
+    this.toolGroups = groups;
     this.rebuild();
   }
 
@@ -38,11 +59,16 @@ export class Router {
         this.groups.get(group).push({ provider, model });
       }
     }
+    for (const [name, tools] of this.toolGroups) {
+      const base = this.groups.get(tools.base) ?? [];
+      this.groups.set(name, base.map(t => ({ ...t, tools })));
+    }
     this.targets = new Map();
     for (const group of this.groups.values()) {
       for (const t of group) this.targets.set(targetId(t), t);
     }
     for (const key of this.state.keys()) if (!this.targets.has(key)) this.state.delete(key);
+    for (const t of this.targets.values()) this.latency.restore(t);
   }
 
   has(model) { return this.groups.has(model); }
@@ -54,18 +80,20 @@ export class Router {
       const { catalog, error, lastAttempt, tries } = this.sources.get(name);
       return [name, {
         base_url: p.base_url, has_api_key: Boolean(p.api_key), key_managed: Boolean(p.key_managed), discover: p.discover,
+        panel_managed: Boolean(p.panel_managed),
         count: catalog?.models.length ?? null, synced_at: catalog?.ts ?? null, error: error ?? null,
         probe_ms: catalog?.ms ?? null, attempted_at: lastAttempt, tries,
       }];
     }));
   }
 
-  async sync(periodic = false) {
+  async sync(periodic = false, { automatic = periodic, provider } = {}) {
     if (this.syncing) return this.syncing;
     const jobs = [...this.sources].filter(([name]) => {
       const p = this.config.providers[name];
       const source = this.sources.get(name);
-      return p.discover && p.api_key && (!periodic || !source.next || source.next <= Date.now());
+      return (!provider || provider === name) && p.discover && p.api_key && !(automatic && p.manual_sync) &&
+        (!periodic || !source.next || source.next <= Date.now());
     });
     const worker = async () => {
       while (jobs.length && !this.retired) {
@@ -103,7 +131,11 @@ export class Router {
 
   quality(t) {
     const source = this.sources.get(t.provider);
-    const entry = source.controls.get(t.model);
+    if (t.tools) {
+      const parent = this.quality({ ...t, tools: undefined });
+      if (parent.disabled || parent.status === 'blocked') return { ...parent, inherited: true };
+    }
+    const entry = source.controls.get(t.tools ? targetId(t) : t.model);
     if (!entry) return { status: 'unknown' };
     if (entry.value.status === 'passed' && entry.id !== source.id) {
       return { status: 'unknown', disabled: entry.value.disabled };
@@ -115,7 +147,7 @@ export class Router {
     const source = this.sources.get(t.provider);
     const current = this.quality(t);
     const next = patch.status ? { disabled: current.disabled, ...patch } : { ...current, ...patch };
-    source.controls.set(t.model, { id: source.id, value: next });
+    source.controls.set(t.tools ? targetId(t) : t.model, { id: source.id, value: next });
     this.store?.setMeta('quality:' + source.qualityId, JSON.stringify([...source.controls]));
     return next;
   }
@@ -135,7 +167,7 @@ export class Router {
       const result = await checkQuality({ ...t, providerConfig }, t.timeout_ms ?? providerConfig.timeout_ms ?? this.config.timeout_ms);
       if (this.retired) throw new Error('配置已重载');
       if (this.quality(t) !== previous && this.quality(t).status === 'blocked') return this.quality(t);
-      if (result.status === 'passed') this.success(key, 'chat', result.latency_ms);
+      if (result.status === 'passed') this.recovered(t);
       return this.setQuality(t, result);
     } finally {
       this.pending.delete(key);
@@ -147,10 +179,10 @@ export class Router {
   eligible(t, kind) {
     const quality = this.quality(t);
     if (!this.config.providers[t.provider].api_key || quality.disabled || quality.status === 'blocked') return false;
-    if (kind === 'embeddings') return true;
+    if (kind === 'embeddings') return !t.tools;
     const result = this.coding.get(t, familyOf(kind));
     if (result?.paused || result?.status === 'blocked') return false;
-    if (this.config.require_coding) return result?.status === 'passed';
+    if (this.config.require_coding || t.tools) return result?.status === 'passed';
     return !this.config.require_verified || quality.status === 'passed' || result?.status === 'passed';
   }
 
@@ -167,7 +199,9 @@ export class Router {
       const check = kind === 'embeddings' ? null : this.coding.get(t, familyOf(kind));
       const verified = quality.status === 'passed' || check?.status === 'passed';
       // Compare synthetic turn times only between channels without live samples.
-      const checkMs = !fresh && check?.status === 'passed' && !check.error ? check.latency_ms : null;
+      const short = check?.availability;
+      const checkMs = !fresh && short?.status === 'passed' && now - short.checked_at < SAMPLE_TTL
+        ? short.latency_ms : !fresh && check?.status === 'passed' && !check.error ? check.latency_ms : null;
       const eligible = this.eligible(t, kind);
       const ready = !s?.cooldownUntil || s.cooldownUntil <= now;
       return { ...t, key, order, providerConfig, quality, eligible, ready, verified, checkMs,
@@ -199,17 +233,12 @@ export class Router {
     }));
   }
 
-  success(key, kind, latency) {
+  success(key, kind, latency, total, wait) {
     const now = Date.now();
     const s = this.state.get(key) ?? {};
-    if (kind && Number.isFinite(latency)) {
-      s.samples ??= {};
-      const old = s.samples[kind];
-      const ms = old && now - old.at < SAMPLE_TTL ? old.ms * .7 + latency * .3 : latency;
-      s.samples[kind] = { ms, at: now };
-    }
     Object.assign(s, { failures: 0, cooldownUntil: 0, last_error: null, last_ok_at: now });
     this.state.set(key, s);
+    if (kind && Number.isFinite(latency)) this.latency.record(key, s, kind, latency, total, now, wait);
   }
 
   recovered(target) {
@@ -231,26 +260,32 @@ export class Router {
   snapshot(kind = 'chat') {
     return this.modelIds().map(model => {
       const ranked = this.ranked(model, kind);
+      const bridges = kind.startsWith('chat')
+        ? this.ranked(model, kind.replace('chat', 'responses')).filter(t => this.canBridgeChat(t)) : [];
       const targets = new Array(ranked.length);
       ranked.forEach((t, i) => {
         const s = this.state.get(t.key) ?? {};
         const bridge = kind.startsWith('chat') && !t.eligible && this.coding.get(t, 'responses');
         const pausedBridge = bridge?.status === 'passed' && bridge.paused &&
           !t.quality.disabled && t.quality.status !== 'blocked' && !!t.providerConfig.api_key;
+        const index = !t.eligible ? bridges.findIndex(b => b.key === t.key) : -1;
+        const view = index >= 0 || pausedBridge ? kind.replace('chat', 'responses') : kind;
         targets[t.order] = {
           key: t.key, provider: t.provider, upstream_model: t.model,
           has_api_key: Boolean(t.providerConfig.api_key), quality: t.quality,
           via_responses: kind.startsWith('chat') && !t.eligible && this.canBridgeChat(t),
           paused_responses: pausedBridge ? this.coding.snapshot(t, 'responses') : undefined,
           coding: kind === 'embeddings' ? null : this.coding.snapshot(t, familyOf(kind)),
-          eligible: t.eligible, ready: t.ready, latency_ms: t.latency_ms, rank: t.eligible ? i + 1 : null,
+          eligible: t.eligible, ready: t.ready, latency_ms: bridges[index]?.latency_ms ?? t.latency_ms,
+          latency: this.latency.view(t, view),
+          rank: t.eligible ? i + 1 : index >= 0 ? ranked.filter(r => r.eligible).length + index + 1 : null,
           failures: s.failures ?? 0,
           cooldown_until: t.ready ? null : new Date(s.cooldownUntil).toISOString(),
           last_error: s.last_error ?? null,
           last_ok_at: s.last_ok_at ? new Date(s.last_ok_at).toISOString() : null,
         };
       });
-      return { model, strategy: this.strategy(model), targets };
+      return { model, strategy: this.strategy(model), targets, tools: this.toolGroups.has(model) };
     });
   }
 }

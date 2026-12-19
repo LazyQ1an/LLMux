@@ -85,9 +85,12 @@ async function upstreamJSON(provider, path, body, timeout) {
     await res.body?.cancel();
     throw new Error('HTTP ' + res.status);
   }
+  return readUpstreamJSON(res, body ? 1024 * 1024 : 8 * 1024 * 1024);
+}
+
+export async function readUpstreamJSON(res, limit = 8 * 1024 * 1024) {
   const chunks = [];
   let size = 0;
-  const limit = body ? 1024 * 1024 : 8 * 1024 * 1024;
   for await (const chunk of res.body) {
     size += chunk.length;
     if (size > limit) throw new Error('Upstream metadata too large');
@@ -179,7 +182,7 @@ export async function checkQuality(target, timeout) {
 /** Two synthetic turns. Never execute a model-supplied tool or pass user data. */
 export async function checkCoding(target, family, timeout, attempt = { request_count: 0 }, onRequest) {
   const responses = family === 'responses';
-  const call = (input, force) => {
+  const call = async (input, force) => {
     const fn = {
       name: 'read_symbol', description: 'Look up a symbol in the example project.',
       parameters: { type: 'object', properties: { symbol: { type: 'string' } },
@@ -189,11 +192,19 @@ export async function checkCoding(target, family, timeout, attempt = { request_c
     const choice = responses ? { type: 'function', name: fn.name } : { type: 'function', function: { name: fn.name } };
     attempt.request_count++;
     onRequest?.();
-    return upstreamJSON(target.providerConfig, responses ? '/responses' : '/chat/completions', {
+    const send = body => upstreamJSON(target.providerConfig, responses ? '/responses' : '/chat/completions', body, timeout);
+    const request = {
       model: target.model, tools: [tool], tool_choice: force ? choice : 'none',
       ...(responses ? { input, stream: true, store: false, max_output_tokens: 1024 }
         : { messages: input, stream: false, max_completion_tokens: 1024 }),
-    }, timeout);
+    };
+    if (!target.tools) return send(request);
+    const { prepareTools, runTools } = await import('./tool-groups.js');
+    const { chatResponse } = await import('./chat-bridge.js');
+    // Test the same text-only adapter. No configured tool can run during a check.
+    const plan = prepareTools({ ...target.tools, client: [], server: [] }, request, !responses);
+    const data = await runTools(plan, target, responses, send);
+    return responses ? data : (await chatResponse(Response.json(data), target, request, {})).json();
   };
   const symbol = 'cache_' + randomInt(100000, 999999);
   const delta = randomInt(13, 99);
@@ -218,7 +229,16 @@ export async function checkCoding(target, family, timeout, attempt = { request_c
     if (!output?.model || typeof output.model !== 'string') return result('blocked', '未报告模型名');
     if (!matchesModel(target, output.model)) return { ...result('blocked', '返回模型与请求不符'), mismatch: true };
   };
-  const first = await call(input, true);
+  const checkTurn = async (turn, force) => {
+    try { return await call(turn, force); }
+    catch (e) {
+      if (e.toolOutput) return { verdict: result('blocked', e.message) };
+      if (e.mismatch) return { verdict: { ...result('blocked', '返回模型与请求不符'), mismatch: true } };
+      throw e;
+    }
+  };
+  const first = await checkTurn(input, true);
+  if (first?.verdict && target.tools) return first.verdict;
   const issue = verify(first);
   if (issue) return issue;
   const message = first.choices?.[0]?.message;
@@ -234,7 +254,8 @@ export async function checkCoding(target, family, timeout, attempt = { request_c
   const next = responses
     ? [...input, ...first.output, { type: 'function_call_output', call_id: id, output: code }]
     : [...input, message, { role: 'tool', tool_call_id: id, content: code }];
-  const second = await call(next, false);
+  const second = await checkTurn(next, false);
+  if (second?.verdict && target.tools) return second.verdict;
   const secondIssue = verify(second);
   if (secondIssue) return secondIssue;
   const text = responses

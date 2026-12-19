@@ -1,4 +1,5 @@
 import { checkAvailability, checkCoding, failedBeforeSend, upstreamProblem } from './channels.js';
+import { targetId } from './latency.js';
 
 // The service timezone controls both the daily quality window and key budgets.
 export function morning(now = Date.now(), days = 0) {
@@ -35,7 +36,7 @@ export function scheduleMorning(run) {
 
 const RETRY = 5 * 3600000;
 export const familyOf = kind => kind?.startsWith('responses') ? 'responses' : 'chat';
-const channel = (target, family) => family + ':' + target.provider + '/' + target.model;
+const channel = (target, family) => family + ':' + targetId(target);
 
 export class CodingChecks {
   constructor(router) {
@@ -62,10 +63,16 @@ export class CodingChecks {
   }
 
   get(target, family) {
-    return this.results.get(target.provider).get(channel(target, family));
+    const item = this.results.get(target.provider).get(channel(target, family));
+    if (item && target.tools && item.revision !== target.tools.revision) {
+      return { last_attempt: item.attempted_at ?? item.checked_at ?? item.last_attempt,
+        reason: '工具配置已更新，请重新质检。同日已测的渠道可预约次日复检。', opt_in: item.opt_in === false ? false : undefined };
+    }
+    return item;
   }
 
   save(target, family, value) {
+    if (target.tools) value = { ...value, revision: target.tools.revision };
     const entries = this.results.get(target.provider);
     entries.set(channel(target, family), value);
     const source = this.router.sources.get(target.provider);
@@ -220,7 +227,7 @@ export class CodingChecks {
           Object.assign(patch, { paused: true, retry_at: now + RETRY, incident: result.error });
           // A transport failure before sending the automatic probe leaves
           // one unused check. A fresh catalog can trigger it, never unpause.
-          patch.awaiting_catalog = automatic && unsent && providerConfig.discover && router.config.auto_discover;
+          patch.awaiting_catalog = automatic && unsent && providerConfig.discover && !providerConfig.manual_sync && router.config.auto_discover;
         }
       }
       this.save(target, family, patch);
@@ -332,7 +339,7 @@ export class CodingChecks {
     const worker = async () => {
       while (queue.length && !this.router.retired) {
         const { target, family } = queue.shift();
-        if (!this.router.targets.has(target.provider + '/' + target.model) || !this.probeDue(target, family, now)) continue;
+        if (!this.router.targets.has(targetId(target)) || !this.probeDue(target, family, now)) continue;
         const scheduled = now >= this.get(target, family).retry_at;
         await this.probe(target, family, undefined, scheduled);
       }

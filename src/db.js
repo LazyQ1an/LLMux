@@ -62,6 +62,10 @@ export class Store {
     const columns = this.db.prepare('PRAGMA table_info(requests)').all();
     if (!columns.some(c => c.name === 'cost_usd')) this.db.exec('ALTER TABLE requests ADD COLUMN cost_usd REAL');
     if (!columns.some(c => c.name === 'cached_tokens')) this.db.exec('ALTER TABLE requests ADD COLUMN cached_tokens INTEGER');
+    if (!columns.some(c => c.name === 'wait_ms')) {
+      this.db.exec('ALTER TABLE requests ADD COLUMN wait_ms INTEGER');
+      this.setMeta('legacy_latency_last_id', String(this.db.prepare('SELECT MAX(id) AS id FROM requests').get().id ?? 0));
+    }
     if (!this.db.prepare('PRAGMA table_info(keys)').all().some(c => c.name === 'limits')) {
       this.db.exec("ALTER TABLE keys ADD COLUMN limits TEXT NOT NULL DEFAULT '{}'");
     }
@@ -71,8 +75,8 @@ export class Store {
     this.insertRequest = this.db.prepare(
       `INSERT INTO requests
         (ts, key_id, key_name, model, provider, upstream_model, endpoint, status, ok, stream,
-         prompt_tokens, completion_tokens, total_tokens, latency_ms, error, attempts, cost_usd, cached_tokens)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         prompt_tokens, completion_tokens, total_tokens, latency_ms, error, attempts, cost_usd, cached_tokens, wait_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
   }
 
@@ -181,8 +185,16 @@ export class Store {
       r.total_tokens ?? 0,
       r.latency_ms ?? 0,
       r.error ?? null,
-      r.attempts ?? null, r.cost_usd ?? null, r.cached_tokens ?? 0,
+      r.attempts ?? null, r.cost_usd ?? null, r.cached_tokens ?? 0, r.wait_ms ?? null,
     );
+  }
+
+  historicalTiming() {
+    const last = Number(this.getMeta('legacy_latency_last_id'));
+    if (!last) return [];
+    return this.db.prepare(`SELECT provider, upstream_model, latency_ms, MAX(ts) AS ts FROM requests
+      WHERE ts >= ? AND id <= ? AND ok = 1 AND wait_ms IS NULL AND provider IS NOT NULL AND upstream_model IS NOT NULL
+      GROUP BY provider, upstream_model`).all(Date.now() - 7 * 86400000, last);
   }
 
   stats({ from, to, hourly = false, keyId, page = 1 }) {
@@ -199,12 +211,17 @@ export class Store {
     // Use sums, not rounded model averages, to avoid another scan over the request log.
     const totals = { requests: 0, successes: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost_usd: 0, unpriced: 0 };
     let latency = 0;
-    const by_model = grouped('model, SUM(latency_ms) AS latency', 'model', 'requests DESC, model')
-      .map(({ latency: ms, ...row }) => {
+    let wait = 0, measured = 0;
+    const by_model = grouped('model, SUM(latency_ms) AS latency, SUM(wait_ms) FILTER (WHERE ok=1) AS waited, COUNT(wait_ms) FILTER (WHERE ok=1) AS measured', 'model', 'requests DESC, model')
+      .map(({ latency: ms, waited, measured: n, ...row }) => {
         for (const field of Object.keys(totals)) totals[field] += row[field];
         latency += ms;
-        return { ...row, avg_latency_ms: Math.trunc(ms / row.requests) };
+        wait += waited ?? 0;
+        measured += n;
+        return { ...row, avg_latency_ms: Math.trunc(ms / row.requests), avg_wait_ms: n ? Math.round(waited / n) : null };
       });
+    totals.avg_wait_ms = measured ? Math.round(wait / measured) : null;
+    totals.measured = measured;
     totals.errors = totals.requests - totals.successes;
     totals.avg_latency_ms = totals.requests ? Math.trunc(latency / totals.requests) : 0;
 
@@ -221,7 +238,7 @@ export class Store {
       result.by_provider = grouped('provider, upstream_model', 'provider, upstream_model', 'requests DESC');
       const size = 20;
       const rows = this.db.prepare(`
-        SELECT ts, model, provider, upstream_model, endpoint, status, ok, stream, latency_ms,
+        SELECT ts, model, provider, upstream_model, endpoint, status, ok, stream, latency_ms, wait_ms,
                prompt_tokens, completion_tokens, total_tokens, attempts, error, cost_usd, cached_tokens
         ${range} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?
       `).all(...params, size, (page - 1) * size);

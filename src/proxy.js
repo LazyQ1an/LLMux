@@ -1,5 +1,6 @@
-import { apiProblem, failedBeforeSend, matchesModel, upstreamHeaders, upstreamProblem } from './channels.js';
+import { apiProblem, failedBeforeSend, matchesModel, readUpstreamJSON, upstreamHeaders, upstreamProblem } from './channels.js';
 import { chatToResponses, chatResponse } from './chat-bridge.js';
+import { prepareTools, runTools, toolsSSE } from './tool-groups.js';
 
 const RETRY_STATUS = new Set([401, 402, 403, 404, 408, 429]);
 const INPUT_ERRORS = new Set(['context_length_exceeded', 'unsupported_parameter', 'invalid_request_error', 'invalid_value']);
@@ -49,6 +50,17 @@ export async function forwardRequest(options) {
   const { router, model, endpoint, body, stream, clientSignal, priced } = options;
   const kind = endpoint === '/embeddings' ? 'embeddings' :
     (endpoint === '/responses' ? 'responses' : 'chat') + (stream ? '_stream' : '');
+  const group = router.toolGroups.get(model);
+  if (group) {
+    try {
+      if (kind === 'embeddings') throw new Error('工具组不支持向量请求');
+      options = { ...options, plan: prepareTools(group, body, endpoint === '/chat/completions') };
+    } catch (e) {
+      const reason = e.toolInput || kind === 'embeddings' ? e.message : '工具组请求格式无效';
+      return { attempts: 0, error: { status: 400, reason,
+        body: errorBody(reason, 'invalid_request_error', 'unsupported_tool_request') } };
+    }
+  }
   let targets = router.candidates(model, kind);
   if (endpoint === '/responses' && body.previous_response_id != null) {
     targets = targets.filter(t => router.binding(t) === options.binding);
@@ -58,8 +70,9 @@ export async function forwardRequest(options) {
         'invalid_request_error', 'previous_response_route_unavailable'),
     } };
   }
+  const bridgeKind = stream ? 'responses_stream' : 'responses';
   const compatible = endpoint === '/chat/completions'
-    ? router.candidates(model, 'responses_stream').filter(t => router.canBridgeChat(t)) : [];
+    ? router.candidates(model, bridgeKind).filter(t => router.canBridgeChat(t)) : [];
   if (!targets.length && !compatible.length) return unavailable(router, model, kind);
   const allowed = t => !priced || priced(t.model);
   targets = targets.filter(allowed);
@@ -81,7 +94,7 @@ export async function forwardRequest(options) {
       body: errorBody(reason, 'invalid_request_error', 'unsupported_chat_request') } };
   }
   const result = await dispatch({ ...options, body: converted, endpoint: '/responses', client: body },
-    verified, 'responses_stream');
+    verified, bridgeKind);
   result.attempts += native?.attempts ?? 0;
   result.bridged = true;
   return result;
@@ -89,7 +102,7 @@ export async function forwardRequest(options) {
 
 // No response bytes have been sent downstream here. Finish buffering JSON or
 // wait for the first SSE data line before committing to a target.
-async function dispatch({ router, model, endpoint, body, stream, clientSignal, client }, targets, kind, hasFallback = false) {
+async function dispatch({ router, model, endpoint, body, stream, clientSignal, client, plan, received }, targets, kind, hasFallback = false) {
   let attempts = 0;
   let lastError;
 
@@ -104,6 +117,8 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
     const timer = setTimeout(() => ac.abort(), timeout);
     const signal = AbortSignal.any([ac.signal, clientSignal]);
     const started = performance.now();
+    const tracking = router.latency.begin(target.key, kind, received);
+    let streaming = false;
     attempts++;
 
     const rejectUpstream = (reason, quarantine = false) => {
@@ -122,19 +137,35 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
 
     try {
       const headers = upstreamHeaders(provider);
-      const connect = () => fetch(joinUrl(provider.base_url, endpoint), {
+      const connect = payload => fetch(joinUrl(provider.base_url, endpoint), {
         method: 'POST', headers, signal, redirect: 'error',
-        body: JSON.stringify({ ...body, model: target.model }),
+        body: JSON.stringify({ ...payload, model: target.model }),
       });
+      const bridgeState = {};
+      let turns = 0;
+      const send = async payload => {
+        if (turns++) attempts++;
+        const reply = await connect(payload);
+        if (!reply.ok) return reply;
+        if (reply.headers.get('content-type')?.includes('text/html')) return reply;
+        return readUpstreamJSON(reply);
+      };
+      const request = async () => {
+        if (!plan) return connect(body);
+        const data = await runTools(plan, target, endpoint === '/responses', send);
+        if (data instanceof Response) return data;
+        if (client || endpoint === '/chat/completions') return chatResponse(Response.json(data), target, client ?? body, bridgeState);
+        return stream ? toolsSSE(data) : Response.json(data);
+      };
       let upstream;
-      try { upstream = await connect(); }
+      try { upstream = await request(); }
       catch (error) {
         // Prefer fast failover. Only the last route can reconnect once, still
         // inside its original timeout, before any HTTP request was sent.
-        if (hasFallback || index + 1 < targets.length || signal.aborted || !failedBeforeSend(error) ||
+        if (plan || hasFallback || index + 1 < targets.length || signal.aborted || !failedBeforeSend(error) ||
             (client ? !router.canBridgeChat(target) : !router.eligible(target, kind))) throw error;
         attempts++;
-        upstream = await connect();
+        upstream = await request();
       }
       const { status } = upstream;
       if (RETRY_STATUS.has(status) || status >= 500) {
@@ -149,8 +180,7 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
         rejectUpstream('上游返回网页，预期为 API 响应');
         continue;
       }
-      const bridgeState = {};
-      const response = client && upstream.ok ? await chatResponse(upstream, target, client, bridgeState) : upstream;
+      const response = client && !plan && upstream.ok ? await chatResponse(upstream, target, client, bridgeState) : upstream;
       const type = response.headers.get('content-type')?.toLowerCase() ?? '';
       if (response.ok && stream && !type.includes('application/json')) {
         const reader = response.body.getReader();
@@ -185,7 +215,9 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
             continue;
           }
           const firstChunk = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
-          return { response, target, attempts, firstChunk, tap, kind, bridgeState, cancel: () => ac.abort(), latency: performance.now() - started };
+          streaming = true;
+          return { response, target, attempts, firstChunk, tap, kind, bridgeState, tracking, started,
+            cancel: () => ac.abort(), latency: performance.now() - started };
         } finally {
           reader.releaseLock();
         }
@@ -221,6 +253,12 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
       return { response, target, attempts, buffer, payload, kind, latency: performance.now() - started };
     } catch (error) {
       if (clientSignal.aborted) return { aborted: true, attempts };
+      if (error.toolOutput) {
+        ac.abort();
+        router.failure(target.key, error.message);
+        lastError = { status: 502, reason: error.message, target };
+        continue;
+      }
       if (error.mismatch) {
         rejectUpstream('上游返回模型不匹配', true);
         continue;
@@ -240,6 +278,7 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
         target,
       };
     } finally {
+      if (!streaming) tracking.end();
       clearTimeout(timer);
     }
   }
@@ -275,6 +314,7 @@ export function createUsageTap(target) {
   let mismatch = false;
   let hasData = false;
   let content = false;
+  let output = false;
   let incomplete = false;
   let malformed = false;
   let skipping = false;
@@ -291,6 +331,19 @@ export function createUsageTap(target) {
     }
     try {
       const chunk = JSON.parse(data);
+      const choice = chunk?.choices?.[0];
+      const delta = choice?.delta ?? choice?.message;
+      const visibleItem = item => item?.type === 'function_call' || item?.content?.some?.(part => part?.text || part?.refusal);
+      if (delta?.content || delta?.refusal || delta?.tool_calls?.length || delta?.function_call ||
+          (['response.output_text.delta', 'response.refusal.delta', 'response.function_call_arguments.delta',
+            'response.reasoning_summary_text.delta'].includes(chunk?.type) && chunk.delta) ||
+          (chunk?.type === 'response.output_item.added' && chunk.item?.type === 'function_call') ||
+          (chunk?.type === 'response.output_item.done' && visibleItem(chunk.item)) ||
+          (chunk?.type === 'response.completed' && chunk.response?.output?.some?.(visibleItem))) output = true;
+      if (!output && delta?.role && !choice.finish_reason && !chunk.error) {
+        if (target && !matchesModel(target, chunk.model)) mismatch = true;
+        return;
+      }
       if (chunk?.type === 'response.created' || chunk?.type === 'response.in_progress') {
         if (target && !matchesModel(target, chunk?.response?.model)) mismatch = true;
         return;
@@ -316,6 +369,7 @@ export function createUsageTap(target) {
 
   return {
     get hasData() { return hasData; },
+    get output() { return output; },
     get failed() { return failed; },
     get problem() { return problem; },
     get inputError() { return inputError; },

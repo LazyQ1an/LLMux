@@ -570,6 +570,253 @@ const successEvent = (output, model = 'model') => ({
 const reply = text => ({ type: 'message', content: [{ type: 'output_text', text }] });
 const hello = { model: 'agent', messages: [{ role: 'user', content: 'hi' }] };
 
+const toolProfile = { action: 'save', name: 'tools/dev', base: 'agent', prompt: 'Check the project first.', force: true };
+const fileTool = { name: 'read_file', parameters: { type: 'object', required: ['path'],
+  properties: { path: { type: 'string' } }, additionalProperties: false } };
+const callText = (llmux_tool, args) => JSON.stringify({ llmux_tool, arguments: args });
+function textOnly(item, res, text) {
+  assert.equal(item.body.tools, undefined);
+  assert.equal(item.body.tool_choice, undefined);
+  assert.equal(item.body.model, 'model');
+  if (item.body.input) return bridgeStream(res, [successEvent([reply(text)])]);
+  res.end(JSON.stringify({ model: item.body.model, choices: [{ message: { content: text } }],
+    usage: { prompt_tokens: 4, completion_tokens: 2, total_tokens: 6 } }));
+}
+
+for (const family of ['chat', 'responses']) {
+  test('text-only ' + family + ' gateway passes isolated coding checks, returns function calls and accepts tool results', async t => {
+    const { app, store, request, requests } = await gateway(t, (item, res) => {
+      const input = item.body.messages ?? item.body.input;
+      assert.match(input[0].content, /Check the project first/);
+      const testCase = input[1].content.match(/ACTIVE_SYMBOL=(\w+) OFFSET=(\d+)/);
+      let text;
+      if (testCase) {
+        const [, symbol, offset] = testCase;
+        assert.ok(input[1].content.length > 25000);
+        const match = input.at(-1).content.match(/\+ (\d+)/);
+        text = match ? String(offset % 7 * 3 + Number(match[1])) : callText('read_symbol', { symbol });
+      } else {
+        assert.match(input[0].content, /read_file/);
+        text = input.at(-1).content.includes('my project') ? 'done' : callText('read_file', { path: 'package.json' });
+      }
+      textOnly(item, res, text);
+    }, { require_coding: true });
+    const create = (override, token) => request('/admin/tool-groups', { ...toolProfile, ...override }, token);
+    assert.equal((await create({}, store.createKey('client').key)).status, 401);
+    assert.equal((await create({ name: 'agent' })).status, 400);
+    assert.equal((await create({ client: [fileTool, fileTool] })).status, 400);
+    assert.equal((await create({ server: ['other'] })).status, 400);
+    assert.equal((await create({})).status, 200);
+    const model = toolProfile.name;
+    const target = () => app.router.groups.get(model)[0];
+    const visible = () => app.router.clientModels('chat').includes(model);
+    assert.equal(visible(), false);
+    const result = await app.router.coding.run(target(), family);
+    assert.equal(result.status, 'passed', JSON.stringify(result));
+    assert.equal(requests.length, 2);
+    assert.equal(visible(), true);
+    assert.equal(app.router.clientModels('chat').includes('agent'), false);
+    assert.equal(app.router.clientModels('embeddings').includes(model), false);
+    assert.equal(app.router.snapshot(family).find(m => m.model === model).targets[0].latency.business, null);
+    await request('/admin/reload', {});
+    assert.equal(visible(), true);
+    const chat = { ...hello, model, tools: [{ type: 'function', function: fileTool }] };
+    const post = data => request('/v1/chat/completions', { ...chat, ...data });
+    const first = await post({});
+    assert.equal(first.status, 200);
+    if (family === 'responses') assert.equal(first.headers.get('x-llmux-upstream-api'), 'responses');
+    const { message, finish_reason } = (await first.json()).choices[0];
+    assert.equal(finish_reason, 'tool_calls');
+    const fn = message.tool_calls[0];
+    assert.equal(fn.function.name, 'read_file');
+    assert.deepEqual(JSON.parse(fn.function.arguments), { path: 'package.json' });
+    const second = await post({ messages: [...chat.messages, message, { role: 'tool', tool_call_id: fn.id, content: 'my project' }] });
+    assert.equal((await second.json()).choices[0].message.content, 'done');
+    assert.match(await (await post({ stream: true })).text(), /"tool_calls".*read_file/);
+    const orphan = await post({ messages: [...chat.messages, { role: 'tool', tool_call_id: 'missing', content: 'bad' }] });
+    assert.equal(orphan.status, 400);
+    assert.equal(requests.length, 5);
+    if (family === 'responses') {
+      const send = overrides => request('/v1/responses', { input: 'hi', model, tools: [{ type: 'function', ...fileTool }], ...overrides });
+      const call = (await (await send({})).json()).output[0];
+      assert.equal(call.type, 'function_call');
+      const follow = await send({ input: [...hello.messages, call, { type: 'function_call_output', call_id: call.call_id, output: 'my project' }] });
+      assert.equal((await follow.json()).output[0].content[0].text, 'done');
+      const stream = await (await send({ stream: true })).text();
+      for (const kind of ['response.function_call_arguments.delta', 'response.output_item.done', 'response.completed']) assert.ok(stream.includes(kind));
+      assert.equal((await send({ previous_response_id: 'prior' })).status, 400);
+    }
+    await request('/admin/channel', { action: 'disable', key: 'a/model' });
+    assert.equal(visible(), false);
+    await request('/admin/channel', { action: 'enable', key: 'a/model' });
+    assert.equal(visible(), true);
+    assert.equal((await create({ prompt: 'Changed' })).status, 200);
+    assert.equal(visible(), false);
+    assert.equal(app.router.coding.snapshot(target(), family).first_check, false);
+    assert.equal(app.router.coding.book(target(), family, true), true);
+    assert.ok(app.router.coding.snapshot(target(), family).next_quality_at >= morning(Date.now(), 1));
+    assert.equal((await create({ action: 'delete' })).status, 200);
+    assert.equal(app.router.has(model), false);
+    assert.equal(app.router.has('agent'), true);
+  });
+}
+
+test('enabled server functions run once, merge usage and honor client tool_choice', async t => {
+  const { app, request, store, requests } = await gateway(t, (item, res) => {
+    const input = item.body.messages;
+    const turn = input.at(-1).content;
+    if (turn.includes('function_call_output')) {
+      assert.equal(JSON.parse(turn).output, 42);
+      return textOnly(item, res, '42');
+    }
+    if (input[0].content.includes('No functions')) return textOnly(item, res, 'plain');
+    textOnly(item, res, callText('llmux_calculate', { a: 6, b: 7, op: '*' }));
+  });
+  const model = toolProfile.name;
+  await request('/admin/tool-groups', { ...toolProfile, server: ['llmux_calculate'] });
+  const first = app.router.groups.get(model)[0];
+  app.router.coding.save(first, 'chat', { status: 'passed' });
+  const send = opts => request('/v1/chat/completions', { ...hello, model, ...opts });
+  const response = await send({});
+  assert.equal(response.headers.get('x-llmux-attempts'), '2');
+  const data = await response.json();
+  assert.equal(data.choices[0].message.content, '42');
+  assert.equal(data.usage.total_tokens, 12);
+  assert.equal(store.stats({ from: 0, to: Date.now() + 1 }).totals.total_tokens, 12);
+  assert.equal((await (await send({ tool_choice: 'none' })).json()).choices[0].message.content, 'plain');
+  assert.equal((await send({ tools: [{ type: 'function', function: { name: 'llmux_calculate' } }] })).status, 400);
+  assert.equal(requests.length, 3);
+});
+
+test('bad tool outputs fail over before delivery and unconfigured or invalid calls never reach clients', async t => {
+  let bad = false;
+  const { app, request, requests } = await gateway(t, (item, res) => {
+    const value = item.url.startsWith('/a/') ? callText('read_file', { path: 7 }) :
+      bad ? callText('unknown', { value: 'private' }) : callText('read_file', { path: 'README.md' });
+    textOnly(item, res, value);
+  });
+  const model = toolProfile.name;
+  await request('/admin/tool-groups', { ...toolProfile, client: [fileTool] });
+  for (const t of app.router.groups.get(model)) app.router.coding.save(t, 'chat', { status: 'passed' });
+  const send = () => request('/v1/chat/completions', { ...hello, model });
+  const first = await send();
+  assert.equal(first.headers.get('x-llmux-attempts'), '2');
+  assert.match(await first.text(), /README\.md/);
+  bad = true;
+  const second = await send();
+  assert.equal(second.status, 502);
+  const text = await second.text();
+  assert.match(text, /工具参数|未提供的工具/);
+  assert.doesNotMatch(text, /private|unknown/);
+  assert.equal(requests.length, 4);
+});
+
+
+test('only admins can add, rotate and remove panel gateways, including after failed discovery', async t => {
+  const { app, store, request, requests } = await gateway(t, (_, res) => res.end('{"data":[{"id":"manual"}]}'));
+  const client = store.createKey('user').key;
+  const calls = [];
+  const original = globalThis.fetch;
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (!String(url).startsWith('https://gateway.example/')) return original(url, init);
+    calls.push({ url, auth: init.headers.get('authorization'), method: init.method, redirect: init.redirect });
+    if (init.headers.get('authorization') === 'Bearer incorrect') return new Response('incorrect', { status: 401 });
+    return Response.json({ data: [{ id: 'plain' }, { id: 'plain' }, { id: 'provider/coder' }] });
+  });
+  const add = { name: '网关-1', action: 'create', base_url: 'https://gateway.example/v1/', key: 'incorrect' };
+  const submit = (override, key) => request('/admin/providers', { ...add, ...override }, key);
+  assert.equal((await submit({}, client)).status, 401);
+  for (const base_url of ['http://gateway.example', 'https://localhost', 'https://127.0.0.1',
+    'https://[::1]', 'https://user@gateway.example', 'https://gateway.example/v1/models', 'https://gateway.example/?token=x']) {
+    assert.equal((await submit({ base_url })).status, 400);
+  }
+  for (const override of [{ name: '__proto__' }, { name: 'a' }, { name: 'a', action: 'delete' }, { key: '' }]) {
+    assert.equal((await submit(override)).status, 400);
+  }
+  assert.equal(calls.length, 0);
+  const added = await (await submit({})).json();
+  assert.equal(added.saved, true);
+  assert.equal(added.provider.error, 'HTTP 401');
+  assert.equal(added.provider.panel_managed, true);
+  assert.ok(!JSON.stringify(added).includes('incorrect'));
+  assert.equal((await submit({})).status, 400);
+  const edit = { action: 'update', base_url: 'https://gateway.example/new' };
+  assert.equal((await submit({ ...edit, key: undefined })).status, 400);
+  const updated = await (await submit({ ...edit, key: 'replacement' })).json();
+  assert.equal(updated.provider.count, 2);
+  assert.equal(updated.provider.error, null);
+  assert.deepEqual(calls, [
+    { url: 'https://gateway.example/v1/models', auth: 'Bearer incorrect', method: 'GET', redirect: 'error' },
+    { url: 'https://gateway.example/new/models', auth: 'Bearer replacement', method: 'GET', redirect: 'error' },
+  ]);
+  assert.equal(requests.length, 0);
+  assert.equal((await request('/admin/reload', {})).status, 200);
+  assert.equal(app.router.groups.get('plain')[0].provider, add.name);
+  assert.doesNotMatch(await (await request('/admin/models')).text(), /incorrect|replacement/);
+  const vault = path.join(path.dirname(app.getConfig().db), 'upstream-keys.json');
+  assert.doesNotMatch(fs.readFileSync(vault, 'utf8'), /incorrect/);
+  if (process.platform !== 'win32') assert.equal(fs.statSync(vault).mode & 0o777, 0o600);
+  assert.equal(requests.length, 0);
+  await request('/admin/discover', {});
+  assert.equal(requests.length, 2);
+  assert.equal((await submit({ action: 'delete' })).status, 200);
+  assert.equal(app.router.has('plain'), false);
+  assert.equal(app.router.has('agent'), true);
+  assert.doesNotMatch(fs.readFileSync(vault, 'utf8'), /replacement|gateway\.example/);
+});
+
+test('user waiting time includes failover, ignores stream roles and survives a reload', async t => {
+  let complete;
+  const { app, store, request, requests } = await gateway(t, (item, res) => {
+    if (item.url.startsWith('/a/')) return setTimeout(() => res.writeHead(503).end(), 65);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(': heartbeat\n\ndata: {"choices":[{"delta":{"role":"assistant"}}]}\n\n');
+    setTimeout(() => {
+      res.write('data: {"choices":[{"delta":{"content":"hi"}}]}\n\n');
+      complete = () => res.end('data: [DONE]\n\n');
+    }, 60);
+  });
+  const client = store.createKey('client');
+  const response = await request('/v1/chat/completions', { ...hello, stream: true }, client.key);
+  const reader = response.body.getReader();
+  let output = '';
+  while (!output.includes('"hi"')) {
+    const chunk = await reader.read();
+    assert.equal(chunk.done, false);
+    output += Buffer.from(chunk.value).toString();
+  }
+  const metrics = () => app.router.snapshot('chat_stream')[0].targets[1].latency;
+  const live = metrics();
+  complete();
+  while (!(await reader.read()).done) { /* drain */ }
+  assert.equal(live.active, 1);
+  assert.equal(live.business.source, 'live');
+  assert.ok(live.business.first_ms >= 105);
+  const sample = metrics().business;
+  assert.equal(metrics().active, 0);
+  assert.equal(sample.wait_ms, live.business.first_ms);
+  assert.ok(sample.wait_ms > sample.ms + 40);
+  assert.ok(sample.total_ms >= sample.wait_ms);
+  const stats = store.stats({ from: 0, to: Date.now() + 1, keyId: client.id });
+  assert.equal(stats.totals.avg_wait_ms, sample.wait_ms);
+  assert.equal(stats.recent.rows[0].wait_ms, sample.wait_ms);
+  assert.equal(stats.recent.rows[0].attempts, 2);
+  assert.equal((await request('/admin/reload', {})).status, 200);
+  assert.deepEqual(metrics().business, sample);
+  assert.equal(app.router.snapshot('responses_stream')[0].targets[1].latency.business, null);
+  assert.equal(requests.length, 2);
+});
+
+test('role and DONE without output never manufacture a first-output measurement', async t => {
+  const { app, request, store } = await gateway(t, (_, res) => bridgeStream(res, [{ choices: [{ delta: { role: 'assistant' } }] }]));
+  await (await request('/v1/chat/completions', { ...hello, stream: true })).text();
+  assert.equal(app.router.snapshot('chat_stream')[0].targets[0].latency.business, null);
+  assert.equal(store.stats({ from: 0, to: Date.now() + 1 }).totals.measured, 0);
+  await request('/admin/reload', {});
+  assert.equal(app.router.snapshot('chat_stream')[0].targets[0].latency.business, null);
+});
+
+
 function interceptConnections(t, fail) {
   const original = globalThis.fetch;
   const seen = [];
