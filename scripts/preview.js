@@ -28,6 +28,8 @@ const config = normalizeConfig({
   },
 });
 const app = createApp({ config, store });
+app.router.configureCompact('east', { scope: 'gpt', turns: 100, tokens: 0, keep: 12 });
+app.router.configureCompact('west', { scope: 'all', turns: 0, tokens: 300000, keep: 12 });
 app.pricing.models = { updated_at: Date.now(), rates: {
   'gpt-4o': { input: 2.5, output: 10, source: '演示' },
   'gpt-4o-mini': { input: 0.15, output: 0.6, source: '演示' },
@@ -114,6 +116,9 @@ for (let d = 0; d < 30; d++) {
     const provider = model === 'gpt-4o-mini' && i % 9 ? 'east' : 'openai';
     const api = embed ? 'embeddings' : 'chat/completions';
     const trace = [{ provider, api, model, status: ok ? 200 : 503, ms: 210 + i * 31 % 620 }];
+    if (!embed && ok && i % 4 === 1 && provider === 'east') {
+      trace[0].compact = { reason: 'turns', turns: 104, retained: 13, before: 32400, after: 6400, saved: 26000 };
+    }
     if (model === 'gpt-4o-mini' && i % 9 === 0) trace.unshift({ provider: 'east', model, api,
       status: 429, reason: '上游限流或额度不足', ms: 72 });
     store.record({

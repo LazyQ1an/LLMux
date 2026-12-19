@@ -120,7 +120,7 @@
           <select id="log-filter" aria-label="筛选请求结果">
             <option value="all">全部请求</option><option value="success">成功</option>
             <option value="error">全部失败</option><option value="upstream">上游失败</option>
-            <option value="local">本地拦截</option><option value="multiple">多次尝试</option>
+            <option value="local">本地处理</option><option value="multiple">多次尝试</option>
           </select>
         </div>
         <div class="view" id="log-list"></div>
@@ -221,6 +221,39 @@
       <div class="actions">
         <button type="button" id="modal-close">取消</button>
         <button type="submit" class="primary" id="submit-key"></button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="compact-modal" class="card" aria-labelledby="compact-title">
+    <form id="compact-form" novalidate>
+      <h2 id="compact-title">上下文压缩</h2>
+      <p class="muted" id="compact-provider"></p>
+      <div class="form-grid">
+        <label>自动压缩范围
+          <select id="compact-scope">
+            <option value="off">关闭自动压缩</option>
+            <option value="gpt">仅 GPT 对话模型</option>
+            <option value="all">全部对话模型</option>
+          </select>
+        </label>
+        <div id="compact-limits">
+          <div class="compact-pair">
+            <label>触发轮数<input id="compact-turns" type="number" min="0" max="10000" inputmode="numeric"></label>
+            <label>估算 Token 阈值<input id="compact-tokens" type="number" min="0" max="10000000" inputmode="numeric"></label>
+          </div>
+          <small>满足任一阈值即压缩。填 0 可关闭该项，每组并行工具调用计 1 轮。</small>
+          <label>保留最近轮数<input id="compact-keep" type="number" min="1" max="100" inputmode="numeric"></label>
+          <small>优先保留最新任务、指令与配对的工具记录。内容过长时会减少保留轮数。</small>
+        </div>
+        <div class="compact-note">
+          <b>本地摘录 · 无额外模型费用</b>
+          <small>旧对话只保留部分原文，可能遗漏细节。需客户端发送完整历史。手动压缩接口独立可用。</small>
+        </div>
+      </div>
+      <p id="compact-error" class="error" role="alert"></p>
+      <div class="actions">
+        <button id="compact-close" type="button">取消</button>
+        <button type="submit" class="primary">保存设置</button>
       </div>
     </form>
   </dialog>

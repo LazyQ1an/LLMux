@@ -570,6 +570,135 @@ const successEvent = (output, model = 'model') => ({
 const reply = text => ({ type: 'message', content: [{ type: 'output_text', text }] });
 const hello = { model: 'agent', messages: [{ role: 'user', content: 'hi' }] };
 
+const compactRule = { scope: 'all', turns: 100, tokens: 0, keep: 12 };
+const longInput = () => Array.from({ length: 105 }, (_, index) => ({ role: 'user', content: 'private task ' + index }));
+
+test('per-gateway compact settings require admin, validate and survive reload', async t => {
+  const { request, store, requests } = await gateway(t, () => assert.fail());
+  const client = store.createKey('editor').key;
+  const save = (compact, key) => request('/admin/compaction', { provider: 'a', compact }, key);
+  assert.equal((await save(compactRule, client)).status, 401);
+  for (const patch of [{ turns: 0 }, { turns: 5 }, { scope: 'test' }, { keep: 0 }, { tokens: -1 }, { tokens: 1.5 }]) {
+    assert.equal((await save({ ...compactRule, ...patch })).status, 400);
+  }
+  assert.equal((await save(compactRule)).status, 200);
+  assert.equal((await request('/admin/reload', {})).status, 200);
+  const { providers } = await (await request('/admin/models')).json();
+  assert.deepEqual(providers.a.compact, compactRule);
+  assert.equal(providers.b.compact.scope, 'off');
+  assert.equal(requests.length, 0);
+});
+
+test('Chat and Responses compact per attempt, retry with original history, and log counts without text', async t => {
+  const { app, store, request, requests } = await gateway(t, ({ url, body }, res) => {
+    if (url.startsWith('/a/')) return res.writeHead(400).end(JSON.stringify({ error: { code: 'context_length_exceeded' } }));
+    res.end(JSON.stringify(body.messages ? { choices: [{ message: { content: 'ok' } }] } :
+      { status: 'completed', output: [reply('ok')] }));
+  }, { models: { agent: { strategy: 'ordered', targets: ['a/model', 'b/model'] } } });
+  app.router.configureCompact('a', compactRule);
+  for (const [path, field] of [['chat/completions', 'messages'], ['responses', 'input']]) {
+    const body = { model: 'agent', [field]: longInput() };
+    const response = await request('/v1/' + path, body);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-llmux-attempts'), '2');
+    assert.equal(response.headers.get('x-llmux-compaction'), null);
+    assert.ok(requests.at(-2).body[field].length < 20);
+    assert.deepEqual(requests.at(-1).body[field], body[field]);
+  }
+  const logs = store.stats({ from: 0, to: Date.now() + 1, logs: true }).recent.rows;
+  assert.equal(logs.length, 2);
+  assert.doesNotMatch(JSON.stringify(logs), /private task/);
+  assert.ok(logs.every(r => r.trace[0].compact.saved > 0 && !r.trace[1].compact));
+});
+
+test('oversized active context skips only the affected channel without an upstream charge or suspension', async t => {
+  const { app, request, requests } = await gateway(t, (item, res) => textOnly(item, res, 'ok'),
+    { models: { agent: { strategy: 'ordered', targets: ['a/model', 'b/model'] } } });
+  const cfg = { ...compactRule, tokens: 1024 };
+  app.router.configureCompact('a', cfg);
+  const body = { ...hello, messages: [{ role: 'user', content: 'x'.repeat(8000) }] };
+  const success = await request('/v1/chat/completions', body);
+  assert.equal(success.status, 200);
+  assert.equal(success.headers.get('x-llmux-attempts'), '1');
+  assert.equal(requests[0].url, '/b/chat/completions');
+  app.router.configureCompact('b', cfg);
+  const rejected = await request('/v1/chat/completions', body);
+  assert.equal(rejected.status, 400);
+  assert.equal((await rejected.json()).error.code, 'context_length_exceeded');
+  assert.equal(requests.length, 1);
+  assert.equal(app.router.candidates('agent', 'chat').length, 2);
+});
+
+test('manual compact and streamed trigger stay local, round-trip privately and obey key limits', async t => {
+  const { request, requests, store } = await gateway(t, (_, res) => res.end(JSON.stringify({
+    output: [reply('ok')], status: 'completed', usage: { input_tokens: 11, output_tokens: 3 },
+  })));
+  const client = store.createKey('editor', { requests: 1, tokens: 10000 });
+  const body = { model: 'agent', input: longInput() };
+  const compact = '/v1/responses/compact';
+  const post = (body, key = client.key) => request('/v1/responses', body, key);
+  assert.equal((await request(compact, body, 'bad')).status, 401);
+  assert.equal((await request(compact, { model: 'agent', previous_response_id: 'old' })).status, 400);
+  assert.equal((await request(compact, { ...body, model: 'unknown' })).status, 404);
+  const manual = await request(compact, body, client.key);
+  assert.equal(manual.status, 200);
+  assert.equal(manual.headers.get('x-llmux-attempts'), '0');
+  const checkpoint = await manual.json();
+  assert.equal(checkpoint.object, 'response.compaction');
+  assert.equal(checkpoint.usage.total_tokens, 0);
+  assert.equal(checkpoint.output[0].type, 'compaction');
+  assert.doesNotMatch(JSON.stringify(checkpoint), /private task/);
+  const streamed = await post({ ...body, stream: true, input: [...checkpoint.output, ...body.input, { type: 'compaction_trigger' }] });
+  assert.equal(streamed.status, 200);
+  const events = (await streamed.text()).split('\n').filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6)));
+  assert.deepEqual(events.map(e => e.type), ['response.created', 'response.output_item.added', 'response.output_item.done', 'response.completed']);
+  assert.deepEqual(events.map(e => e.sequence_number), [0, 1, 2, 3]);
+  const { item } = events[2];
+  assert.deepEqual(events[3].response.output, [item]);
+  assert.equal(item.type, 'compaction');
+  assert.equal(item.encrypted_content.startsWith('llmux.v1.'), true);
+  const resume = { model: 'agent', input: [item, { role: 'user', content: 'continue' }] };
+  for (const bad of [await post(resume, store.createKey('other').key), await post({ ...resume, model: 'other' }),
+    await post({ ...resume, input: [{ ...item, encrypted_content: item.encrypted_content + 'x' }] })]) {
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json()).error.code, 'invalid_compaction_item');
+  }
+  assert.equal(requests.length, 0);
+  assert.equal(store.today(client.id).missing, 0);
+  assert.equal(store.today(client.id).requests, 0);
+  const restored = await post(resume);
+  assert.equal(restored.status, 200);
+  assert.equal(restored.headers.get('x-llmux-checkpoint'), 'restored');
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].body.input.at(-2).content, 'private task 104');
+  assert.equal(requests[0].body.input.at(-1).content, 'continue');
+  assert.doesNotMatch(JSON.stringify(requests), /encrypted_content|compaction_trigger/);
+  assert.equal((await request(compact, body, client.key)).status, 429);
+  assert.equal(store.today(client.id).requests, 1);
+  const records = store.stats({ from: 0, to: Date.now() + 10, logs: true }).recent.rows;
+  assert.doesNotMatch(JSON.stringify(records), /private task|llmux\.v1\./);
+});
+
+test('verified protocol bridge and text-only tool groups compact before encoding the final request', async t => {
+  const { app, request, requests } = await gateway(t, (item, res) => textOnly(item, res, 'ok'), { require_coding: true });
+  const router = app.router;
+  router.configureCompact('a', compactRule);
+  router.configureTools({ ...toolProfile, force: false, client: [fileTool] });
+  for (const model of ['agent', 'tools/dev']) {
+    const target = router.groups.get(model).find(t => t.provider === 'a');
+    router.coding.save(target, 'responses', { status: 'passed' });
+    const response = await request('/v1/chat/completions', { model, messages: longInput() });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('x-llmux-compaction'), 'turns');
+    assert.equal(requests.at(-1).url, '/a/responses');
+    const history = requests.at(-1).body.input;
+    assert.ok(history.length < 20);
+    assert.equal(history.at(-1).content, 'private task 104');
+    if (target.tools) assert.match(history[0].content, /read_file/);
+  }
+});
+
+
 test('JSON-only gateways still return SSE to streaming clients for both interfaces', async t => {
   const { request, store } = await gateway(t, ({ url, body }, res) => {
     res.writeHead(200, { 'content-type': 'application/json' });

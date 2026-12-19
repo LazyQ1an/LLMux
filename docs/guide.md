@@ -143,15 +143,47 @@ curl http://127.0.0.1:8787/v1/chat/completions \
 
 Chat Completions 请求优先走原生 Chat。无合格的原生渠道，或原生渠道在输出前出现服务故障且回退耗尽时，LLMux 会尝试同组内已通过编程质检且未暂停的 Responses 渠道。保留原模型组和密钥限额，按实际使用的上游接口记录健康状态。已输出的流不会被重放。Responses 客户端优先使用原生 Responses，支持会话绑定。只有使用完整历史且请求可以转换时，才可回退到同组已通过编程质检的 Chat 渠道。
 
-反向转接可转换 `instructions`、文本、用户图片 URL、函数定义、并行调用、成对的工具结果、常用采样参数及结构化输出。上游使用非流式 Chat，收齐回复后再按客户端要求返回 JSON 或 SSE。网关不会裁剪历史，也不会为转接结果创建服务端会话。使用 `store: true`、`previous_response_id`、托管工具或后台任务时需原生 Responses。上下文过长、工具不支持和特定不兼容参数可以在输出前换渠道，缺失工具结果等请求错误直接返回，不触发付费恢复检查。
+反向转接可转换 `instructions`、文本、用户图片 URL、函数定义、并行调用、成对的工具结果、常用采样参数及结构化输出。上游使用非流式 Chat，收齐回复后再按客户端要求返回 JSON 或 SSE。协议转接本身保留历史，不为转接结果创建服务端会话。使用 `store: true`、`previous_response_id`、托管工具或后台任务时需原生 Responses。上下文过长、工具不支持和特定不兼容参数可以在输出前换渠道，缺失工具结果等请求错误直接返回，不触发付费恢复检查。
 
 有可选渠道时优先切换。最后一条线路在发送前遇到明确的 DNS 或建连错误时，会在原超时时间内再连接一次。连接尝试计入 `x-llmux-attempts`，一次客户端请求仍按一次统计。收到 HTTP 响应、读取超时或断流时不会对该线路执行这种重连。
 
 面板中的「经 Responses」表示可使用这条兼容路径，原生 Chat 质检仍单独显示。兼容转发使用流式 Responses 和 `store: false`，按客户端要求返回 Chat JSON 或 SSE。支持文本、用户图片、系统提示、函数工具及工具回传、结构化输出和用量。多候选、音频、旧式 `functions`、非空 `stop`、`logprobs` 等请求需要原生 Chat。上游也可能对参数另有限制。
 
-LLMux 将多轮消息、`tools`、`tool_choice`、工具调用 ID、工具结果和流式增量转交给上游。工具由客户端执行。请求体上限 16 MiB，上游的 Token 和上下文限制仍然适用。若上游明确返回 HTTP 400 和 `context_length_exceeded`，有其他合格目标时用完整请求回退。网关不自动裁剪历史。
+LLMux 将多轮消息、`tools`、`tool_choice`、工具调用 ID、工具结果和流式增量转交给上游。工具由客户端执行。请求体上限 16 MiB，上游的 Token 和上下文限制仍然适用。若上游明确返回 HTTP 400 和 `context_length_exceeded`，有其他合格目标时从原始请求回退，并按新目标的压缩规则处理。
 
 对使用 `previous_response_id` 的 Responses 请求，网关按客户端密钥、模型组和响应 ID 的组合哈希查找原渠道，避免把后续请求发给没有前文的网关。保存绑定 30 天，JSON 和 SSE 均支持。原渠道不可用、凭据更换、绑定过期或缺失时返回 409。此时可移除该字段，改为发送完整历史。使用 `store: false` 时不建立绑定，应由客户端保留历史。上游是否真正保存会话取决于提供商，网关不替它保存对话。
+
+### 上下文压缩
+
+**自动处理**　「模型路由 → 上游网关 → 上下文压缩」默认关闭。启用后只影响被选中的网关，适用于 Chat Completions、Responses、兼容转接和文本工具组。规则随网关名称和 Base URL 保存，换密钥会保留，更换地址需重新检查。可以给不同网关设置不同的安全余量。
+
+| 场景 | 范围 | 触发轮数 | 估算 Token | 保留最近轮数 |
+| --- | --- | ---: | ---: | ---: |
+| GPT 对话约 105 轮到达上限 | 仅 GPT | 100 | 0 | 12 |
+| 对话窗口约 320K | 全部对话 | 0 | 300000 | 12 |
+
+- 以实际目标的上游模型 ID 判断 GPT 范围，支持带命名空间的 ID。每条用户消息和每组工具调用各算一轮，并行调用及其结果合并计算。达到任一非零阈值就触发。Token 按请求 JSON 的 UTF-8 字节数除以 3 向上取整，包含工具定义和内联附件，工具组额外注入的指令未计入。不同模型的分词和图片计量方式有差异。请为回复预留余量，避免把阈值设到窗口上限。
+- 压缩在内存中完成，无额外模型调用。保留系统和开发者指令、最新用户任务和近期工具交互。早期文字按任务、关键约束和近期进展摘录，以普通用户角色标注历史背景。早期工具输出、附件及部分细节可能丢失。若保留区过大，优先减少保留轮数，仍无法容纳时尝试其他合格渠道，或返回具体原因。不会为此暂停渠道。
+- 自动压缩只改变当前尝试发往上游的内容。客户端继续管理原始历史，每次回退都从压缩前的输入重新判断。成功时响应头 `x-llmux-compaction` 为 `turns` 或 `tokens`。「请求日志 → 详情」列出每次触发的原因、轮数、估算长度及节省量。计费只参考实际返回的用量。
+- 仅传 `previous_response_id` 或 `conversation` 时，LLMux 无法读取上游历史。客户端应改发完整的 `input`。引用项和服务商私有压缩项不能参与本地摘要，请保留完整历史以备恢复。请求体仍受 16 MiB 限制。
+
+**客户端主动压缩**　即使关闭自动压缩，使用有效密钥和已配置的对话模型也可以调用 `POST /v1/responses/compact`。例如发送以下请求体。
+
+```json
+{
+  "model": "coder",
+  "input": [
+    { "role": "user", "content": "修复 parser.js 中的空输入处理。" },
+    { "role": "assistant", "content": "已补充测试，下一步运行测试。" }
+  ]
+}
+```
+
+返回 `object: "response.compaction"` 和一个包含 `type: "compaction"` 的 `output` 数组。下次把该数组放在 `input` 开头，再追加新消息，并继续传递需要的 `instructions` 和工具定义。也支持在普通 `POST /v1/responses` 的完整历史末尾追加 `{"type":"compaction_trigger"}`，可用 `stream: true` 获取一条压缩项及 `response.completed` 事件。主动压缩通常保留最近 8 轮，必要时缩短，短历史可能没有节省。压缩结果中的历史上限为 512 KiB。
+
+`encrypted_content` 是 LLMux 实例专用的 AES-256-GCM 加密记录，绑定客户端密钥 ID 和模型组。客户端保存并原样回传，LLMux 在转发前还原，成功时返回 `x-llmux-checkpoint: restored`。第三方服务不能直接读取这种记录。实例的随机加密密钥随 SQLite 数据库保存，请保护备份。密钥不匹配、记录损坏或丢失原数据库时需要重新发送完整历史。原生上游的压缩项不会被 LLMux 解密。
+
+主动压缩执行密钥和限额检查，已达限额时返回 429。成功时只记录本地操作，`attempts`、用量和费用均为零，不占转发次数和每日 Token 预算。实际生成仍需通过渠道质检与路由检查。
 
 ### 纯文本工具组
 
@@ -180,7 +212,7 @@ LLMux 将多轮消息、`tools`、`tool_choice`、工具调用 ID、工具结果
 从「API 密钥 → 查看用量」或「用量概览 → 密钥用量」进入详情。可切换今天、近 7 天或近 30 天，查看请求数、失败、Token、平均等待、模型及最终渠道分布。请求明细每页 20 条，列出时间、接口、是否流式、实际上游、状态、尝试次数、等待时间（`wait_ms`）、总耗时（`latency_ms`）和输入输出 Token。平均等待只统计有测量值的成功请求。用刷新按钮获取最新数据。
 
 - 按密钥 ID 汇总，同名密钥彼此独立，改名沿用原历史。删除后已记录用量仍在历史汇总中。最近使用时间在认证通过时更新，最多每秒一次。
-- 统计已进入路由的推理请求，以及模型未配置和限额拦截等本地拒绝。一次调用无论回退几次都只记一条，耗时包含回退，Token 来自最终响应的 `usage`。缺失用量时按零计，旧记录没有尝试次数时显示「—」。这些数据不等同于上游账单。
+- 统计已进入路由的推理请求、主动压缩，以及模型未配置和限额拦截等本地拒绝。一次调用无论回退几次都只记一条，耗时包含回退，Token 来自最终响应的 `usage`。缺失用量时按零计，旧记录没有尝试次数时显示「—」。这些数据不等同于上游账单。
 - SQLite 保存客户端密钥哈希和前缀，请求表只记录元数据及错误摘要，不保存提示词或回答。管理面板默认把管理密钥放在当前标签的 sessionStorage，勾选「记住登录状态」后会改用 localStorage，退出登录清除。
 
 ### 每日限额与参考价
@@ -192,7 +224,7 @@ LLMux 将多轮消息、`tools`、`tool_choice`、工具调用 ID、工具结果
 ```
 
 - `concurrent` 限制同一密钥的在途请求数，`rpm` 限制滚动 60 秒内的请求数。流式请求持续占用并发至完成或断开。超限返回 429 和 `concurrency_limit` 或 `rate_limit_exceeded`。一次客户端请求的多次上游尝试只占一个名额。
-- 留空或 0 表示不限。每日限额按服务进程所在时区的自然日午夜重置。只有推理请求受限。请求次数包含正在处理的请求和已尝试上游的失败，回退仍算一次。未触达上游的本地拒绝（`attempts = 0`）保留在统计记录中，不占每日次数。达到限额返回 HTTP 429 和 `daily_limit`。
+- 留空或 0 表示不限。每日限额按服务进程所在时区的自然日午夜重置。只有推理请求受限。请求次数包含正在处理的请求和已尝试上游的失败，回退仍算一次。未触达上游的本地操作（`attempts = 0`）保留在统计记录中，不占每日次数。达到限额返回 HTTP 429 和 `daily_limit`。
 - Token 和预算根据已完成请求判断，不预扣输出，最后一次和并发请求可能超出限额。若成功响应没有用量，设置了对应限额的密钥会在后续请求中收到无法核算的提示。当日已有未计价成功记录时，预算也会暂停放行。可调整限额，或等待次日重置。
 - `pricing: true` 从 [Models.dev](https://models.dev/api.json) 读取美元参考价，按上游模型 ID 匹配，优先采用原厂来源。同优先级报价冲突或缺失时不估价。有美元预算的密钥会跳过缺价渠道，均无定价时在请求发出前返回 429 和 `price_unavailable`。
 - 单价按每百万 Token 计算。按上游返回的输入、输出和缓存读取量估算，支持目录提供的长上下文分档。上游倍率、套餐、额外收费及回退消耗可能无法体现，旧请求不补价。实际费用以上游账单为准。
@@ -221,7 +253,7 @@ npm start
 
 该端口监听 `0.0.0.0`，只接受客户端密钥。管理页、管理 API 和健康检查仍在原监听端口。配置 DNS、NAT 映射和防火墙后，将 `api_base` 设为客户端可达的地址，如 `https://api.example.com:8443/v1`。该值用于面板展示，外部端口与监听端口可以不同。证书续签后重启服务载入。若 Tunnel 也转发原端口的 `/v1/*`，客户端可以手动切换备用地址。上游请求和模型列表探测始终从服务进程发起。
 
-直连入口的 `GET /` 和 `GET /v1` 只显示接入说明。客户端 Base URL 应以 `/v1` 结尾，完整请求路径例如 `POST /v1/responses`。直连入口对[接口列表](#接口)中的四条业务路径兼容省略或重复一次的 `/v1` 前缀，仍会鉴权。返回 401 时确认使用客户端密钥。返回 503 时查看「巡检与恢复」中的故障原因和复测时间。
+直连入口的 `GET /` 和 `GET /v1` 只显示接入说明。客户端 Base URL 应以 `/v1` 结尾，完整请求路径例如 `POST /v1/responses`。直连入口对[接口列表](#接口)中的业务路径兼容省略或重复一次的 `/v1` 前缀，仍会鉴权。返回 401 时确认使用客户端密钥。返回 503 时查看「巡检与恢复」中的故障原因和复测时间。
 
 ## 其他配置
 
@@ -252,6 +284,7 @@ npm start
 | GET | `/v1/models` | 仅列出该密钥可路由的模型，设置费用预算时还要求匹配报价。按 `kind` 筛选，可选 `chat`、`responses`、`embeddings`、`images`、`speech`、`transcriptions` 或 `rerank`。完整目录见管理页 |
 | POST | `/v1/chat/completions` | 支持 SSE，默认补充 `stream_options.include_usage: true` |
 | POST | `/v1/responses` | 创建响应，支持流式响应和用量 |
+| POST | `/v1/responses/compact` | 本地压缩完整历史，返回实例专用的加密记录 |
 | POST | `/v1/embeddings` | 向量请求 |
 | POST | `/v1/images/generations` | 图片生成 |
 | POST | `/v1/audio/speech` | 语音合成，返回音频 |
@@ -269,6 +302,7 @@ npm start
 | GET | `/admin/models?kind=chat` | 网关、同步状态、速度、质量及排名。kind 可选 `chat`、`chat_stream`、`responses`、`responses_stream` 以及上述非对话类型。根字段 `check_timezone` 为排期时区。对话渠道的 `coding` 包含 `first_check`、`availability`、`next_quality_at` 和 `next_probe_at`，时间为毫秒时间戳 |
 | POST | `/admin/provider-key` | 传 `{"provider":"east","key":"<上游密钥>"}` 设置面板管理的密钥，传空字符串清除 |
 | POST | `/admin/providers` | 传 `{"action":"create","name":"west","base_url":"https://gateway.example/v1","key":"<上游密钥>"}` 添加网关。更新使用 `update`，删除只传 `action: "delete"` 和 `name`。保存成功后查看 `provider.error` 确认同步结果 |
+| POST | `/admin/compaction` | 传 `{"provider":"east","compact":{"scope":"gpt","turns":100,"tokens":0,"keep":12}}` 整体更新。范围为 `off`、`gpt` 或 `all`。在 `/admin/models` 的 `providers` 中读取 |
 | POST | `/admin/tool-groups` | 传 `{"action":"save","name":"tools/coder","base":"coder","force":false,"prompt":"","client":[],"server":["llmux_time"]}` 创建或覆盖工具组。删除传 `{"action":"delete","name":"tools/coder"}`。通过 `GET /admin/models` 读取 `tool_groups` 和 `local_tools` |
 | POST | `/admin/discover` | 空对象同步所有网关，传 `{"provider":"east"}` 同步指定网关 |
 | POST | `/admin/channel` | 传 `{"action":"configure","key":"east/coder","group":"coding","priority":10,"type":"language","protocol":"chat"}` 整体更新分组、优先级、模型类型和上游接口 |

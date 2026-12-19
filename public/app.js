@@ -210,6 +210,7 @@ function showLogin(message = '') {
   $('#mapping').close();
   state.logPage = 1;
   $('#modal').close();
+  $('#compact-modal').close();
   $('#provider-modal').close();
   $('#tools-modal').close();
   $('#tool-groups').replaceChildren();
@@ -327,7 +328,7 @@ function renderStats(data) {
   const t = data.totals;
   const rate = t.requests ? (t.successes / t.requests * 100).toFixed(1) + '%' : '—';
   $('#stat-cards').replaceChildren(
-    metric('activity', '请求总数', fmt(t.requests), `转发 ${fmt(t.requests - t.local)} · 本地拦截 ${fmt(t.local)}`),
+    metric('activity', '请求总数', fmt(t.requests), `转发 ${fmt(t.requests - t.local)} · 本地处理 ${fmt(t.local)}`),
     metric('success', '成功率', rate, `成功 ${fmt(t.successes)} · 失败 ${fmt(t.errors)}`),
     metric('layers', '总 Token', fmt(t.total_tokens), `输入 ${fmt(t.prompt_tokens)} · 输出 ${fmt(t.completion_tokens)}`),
     metric('clock', '平均等待', t.avg_wait_ms != null ? ms(t.avg_wait_ms) : '—',
@@ -441,6 +442,13 @@ function copyId(id) {
   return button;
 }
 
+function compactTrace(info) {
+  if (!info) return '';
+  const label = { turns: '轮数触发', tokens: 'Token 触发', manual: '客户端触发' }[info.reason];
+  return el('small', 'compact-trace', '本地压缩 · ' + label + ' · ' + fmt(info.turns) + ' → ' + fmt(info.retained) +
+    ' 轮 · 估算 ' + fmt(info.before) + ' → ' + fmt(info.after) + ' Token · 节省约 ' + fmt(info.saved));
+}
+
 function viewTrace(r) {
   const detail = $('#trace-body');
   const attempts = r.trace ?? [];
@@ -453,9 +461,9 @@ function viewTrace(r) {
     el('h3', '', '转发记录'), el('p', 'muted', time(r.ts) + ' · ' + (r.error || '请求完成')),
     !attempts.length ? el('p', 'muted', r.attempts === 0 ? '由 LLMux 本地拦截，未请求上游。' : '此版本未保存逐次记录。') :
       el('ol', 'trace-list', attempts.map((a, i) => el('li', '', el('div', '',
-        el('b', '', a.provider + ' / ' + a.model), badge(a.status ? 'HTTP ' + a.status : '连接失败', a.reason ? 'warn' : 'ok')),
+        el('b', '', (a.provider || 'LLMux 本地') + ' / ' + a.model), badge(a.status ? 'HTTP ' + a.status : a.local_rejection ? '本地跳过' : '连接失败', a.reason ? 'warn' : 'ok')),
         el('small', '', '/' + a.api + ' · ' + ms(a.ms) + (a.local_tool ? ' · 本地工具调用' : '') +
-          (a.reason ? ' · ' + a.reason : i < attempts.length - 1 ? ' · 继续请求' : ''))))),
+          (a.reason ? ' · ' + a.reason : i < attempts.length - 1 ? ' · 继续请求' : '')), compactTrace(a.compact)))),
     el('small', 'muted', '流式尝试计时至首个有效事件。仅记录路由信息，不保存对话、工具参数或密钥内容。'));
   $('#trace-modal').showModal();
 }
@@ -465,7 +473,8 @@ function renderLogs({ recent }) {
   const { rows, count, pages, page } = recent;
   const list = rows.map(r => [
     stack(time(r.ts), r.key_name ?? '—'), stack(r.model, (r.endpoint ?? '—') + (r.stream ? ' · 流式' : '')),
-    stack(r.provider ?? '未转发', r.attempts != null ? r.attempts + ' 次尝试' : ''),
+    stack(r.provider ?? (r.ok && r.attempts === 0 ? 'LLMux 本地' : '未转发'),
+      (r.attempts != null ? r.attempts + ' 次尝试' : '') + (r.trace?.some(a => a.compact) ? ' · 已压缩' : '')),
     stack(badge((r.ok ? '成功 ' : r.attempts === 0 ? '拦截 ' : '失败 ') + (r.status ?? ''), r.ok ? 'ok' : 'warn'), r.error ?? ''),
     stack(r.wait_ms != null ? ms(r.wait_ms) : '—', '总计 ' + ms(r.latency_ms)),
     stack(fmt(r.total_tokens), usd(r.cost_usd)), action('详情', () => viewTrace(r)),
@@ -840,6 +849,50 @@ function renderGroups() {
   $('#groups').replaceChildren(...content);
 }
 
+function compactControl(name, rule) {
+  const enabled = rule && rule.scope !== 'off';
+  const label = enabled ? rule.scope === 'gpt' ? '仅 GPT' : '全部对话' : '设置压缩';
+  const limits = enabled && [rule.turns && fmt(rule.turns) + ' 轮', rule.tokens && fmt(rule.tokens) + ' Token'].filter(Boolean).join(' 或 ');
+  const button = action(label, () => editCompact(name, rule), 'link');
+  button.setAttribute('aria-label', name + ' · 上下文压缩 · ' + label);
+  return stack(button, limits);
+}
+
+function editCompact(name, rule) {
+  const modal = $('#compact-modal');
+  const scope = $('#compact-scope');
+  const error = $('#compact-error');
+  const form = $('#compact-form');
+  const cancel = $('#compact-close');
+  const submit = form.querySelector('[type=submit]');
+  $('#compact-provider').textContent = name;
+  error.textContent = '';
+  scope.value = rule.scope;
+  const fields = ['turns', 'tokens', 'keep'];
+  for (const key of fields) $('#compact-' + key).value = rule[key];
+  scope.onchange = () => {
+    $('#compact-limits').hidden = scope.value === 'off';
+    error.textContent = '';
+  };
+  scope.onchange();
+  cancel.onclick = () => modal.close();
+  modal.oncancel = e => { if (submit.disabled) e.preventDefault(); };
+  form.onsubmit = async e => {
+    e.preventDefault();
+    const compact = { ...rule, scope: scope.value };
+    if (scope.value !== 'off') for (const key of fields) compact[key] = $('#compact-' + key).valueAsNumber;
+    submit.disabled = cancel.disabled = true;
+    try {
+      await api('/admin/compaction', 'POST', { provider: name, compact });
+      modal.close();
+      toast(name + (compact.scope === 'off' ? ' 已关闭自动压缩' : ' 已保存压缩设置'));
+      refresh();
+    } catch (e) { error.textContent = e.message; }
+    finally { submit.disabled = cancel.disabled = false; }
+  };
+  modal.showModal();
+}
+
 function editProvider(name = '', info = {}) {
   const dialog = $('#provider-modal');
   const fields = $('#provider-fields');
@@ -1034,6 +1087,7 @@ function renderRoutes(data) {
     stack(name, p.base_url), p.discover ? p.count ?? '未同步' : '手动配置',
     p.probe_ms == null ? '—' : stack(ms(p.probe_ms), p.error ? '上次成功' : p.tries > 1 ? '第 ' + p.tries + ' 次成功' : ''),
     stack(p.error ? explain(p.error) : p.synced_at ? '已同步' : '等待同步', time(p.synced_at) + (p.next_sync ? ' · 下次 ' + checkTime(p.next_sync) : '')),
+    compactControl(name, p.compact),
     el('div', 'actions', p.discover && p.has_api_key ? action('同步', e => syncOne(e.currentTarget, name)) : '',
       p.key_managed ? action(p.panel_managed ? '编辑网关' : p.has_api_key ? '更换密钥' : '填写密钥', () => editProvider(name, p))
       : p.has_api_key ? badge('已配置', 'ok') : badge('缺少密钥', 'off')),
@@ -1041,7 +1095,7 @@ function renderRoutes(data) {
   $('#upstreams').replaceChildren(el('div', 'section-title',
     stack('网关接入', '添加地址和密钥后自动同步，编程质检需单独发起。'), action('添加网关', () => editProvider(), 'primary')),
     panel('上游网关', rows.length + ' 个网关 · ' + models.length + ' 个模型组',
-      table(['网关 / Base URL', '模型数', '直连耗时', '同步状态 / 最近成功', '管理'], rows, '点击「添加网关」接入第一个上游。')));
+      table(['网关 / Base URL', '模型数', '直连耗时', '同步状态 / 最近成功', '上下文压缩', '管理'], rows, '点击「添加网关」接入第一个上游。')));
   const note = gateways ? (data.probe_minutes ? '约每 ' + data.probe_minutes + ' 分钟' : '同步时') +
     '从部署服务器直连上游读取模型列表。此处耗时不代表模型生成速度。同步失败会保留最近一次列表。'
     : checks ? '每天 08:00（' + data.check_timezone + '）启动编程质检。一键巡检只测可用性。业务故障立即复核，失败后每 5 小时复测。检测可能收费。'

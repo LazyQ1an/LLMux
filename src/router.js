@@ -1,3 +1,4 @@
+import { compactSettings } from './compaction.js';
 import { hashToken } from './db.js';
 import { listModels, checkQuality, upstreamProblem } from './channels.js';
 import { CodingChecks, familyOf } from './coding.js';
@@ -23,7 +24,9 @@ export class Router {
       const controls = prior?.qualityId === qualityId ? prior.controls
         : new Map(JSON.parse(store?.getMeta('quality:' + qualityId) ?? '[]'));
       const settings = new Map(JSON.parse(store?.getMeta('mapping:' + qualityId) ?? '[]'));
-      this.sources.set(name, { ...(prior?.id === id ? prior : {}), id, qualityId, catalog, controls, settings });
+      const saved = store?.getMeta('compact:' + qualityId);
+      const compact = compactSettings(saved ? JSON.parse(saved) : undefined);
+      this.sources.set(name, { ...(prior?.id === id ? prior : {}), id, qualityId, catalog, controls, settings, compact });
     }
     this.coding = new CodingChecks(this);
     this.latency = new Latency(this);
@@ -60,6 +63,15 @@ export class Router {
     return { ...prefs, category: prefs && prefs.type !== 'auto' ? prefs.type : category(target.model) };
   }
 
+  configureCompact(provider, rule) {
+    const source = this.sources.get(provider);
+    if (!source || rule == null) throw Object.assign(new Error('请确认网关和压缩设置。'), { compactCode: 'invalid_compaction' });
+    const compact = compactSettings(rule);
+    this.store?.setMeta('compact:' + source.qualityId, JSON.stringify(compact));
+    source.compact = compact;
+    return compact;
+  }
+
   configureModel(t, input) {
     const value = modelSettings(this, t, input);
     const source = this.sources.get(t.provider);
@@ -90,9 +102,9 @@ export class Router {
 
   providers() {
     return Object.fromEntries(Object.entries(this.config.providers).map(([name, p]) => {
-      const { catalog, error, lastAttempt, tries, next } = this.sources.get(name);
+      const { catalog, error, lastAttempt, tries, next, compact } = this.sources.get(name);
       return [name, {
-        base_url: p.base_url, has_api_key: Boolean(p.api_key), key_managed: Boolean(p.key_managed), discover: p.discover,
+        compact, base_url: p.base_url, has_api_key: Boolean(p.api_key), key_managed: Boolean(p.key_managed), discover: p.discover,
         panel_managed: Boolean(p.panel_managed), next_sync: p.manual_sync || !this.config.probe_minutes ? null : next,
         count: catalog?.models.length ?? null, synced_at: catalog?.ts ?? null, error: error ?? null,
         probe_ms: catalog?.ms ?? null, attempted_at: lastAttempt, tries,

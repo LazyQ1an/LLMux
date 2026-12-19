@@ -611,3 +611,19 @@ dialog .actions { margin-top: 24px; }
   #app .view-head:has(#batch-first:not([hidden])) #refresh { grid-column: 2; grid-row: 1; justify-self: end; }
   #app .view-head :is(#batch-first, #batch-start) { font-size: 12px; padding-inline: 5px; }
 }
+
+/* Per-gateway context controls */
+#compact-modal { width: min(460px, 94vw); }
+#compact-provider { margin: 4px 0 0; overflow-wrap: anywhere; }
+#compact-limits { display: grid; gap: 7px; }
+.compact-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+#compact-limits > label { margin-top: 9px; }
+.compact-note { background: var(--soft); border-radius: 12px; padding: 14px; display: grid; gap: 5px; }
+.compact-note b { font-size: 13px; font-weight: 600; }
+.trace-list .compact-trace { display: block; margin-top: 5px; color: var(--ink); }
+#upstreams .stack button { min-height: 22px; justify-self: start; padding: 0; font-size: 13px; }
+#upstreams td .actions { flex-wrap: wrap; }
+@media (max-width: 680px) {
+  #compact-modal { padding: 18px; }
+  #upstreams .stack button { justify-self: end; }
+}

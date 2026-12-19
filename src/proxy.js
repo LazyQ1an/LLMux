@@ -1,3 +1,4 @@
+import { autoCompact } from './compaction.js';
 import { randomUUID } from 'node:crypto';
 import { responsesToChat, responsesReply } from './responses-bridge.js';
 import { mediaPaths, media, supports } from './models.js';
@@ -171,18 +172,27 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
     // An incompatible parameter or long history shouldn't trigger paid recovery.
     const rejectInput = (code, status = 400) => {
       ac.abort();
-      const reason = apiProblem(code) ?? '上游不接受当前请求参数';
+      const reason = code === 'context_length_exceeded' && (body.previous_response_id || body.conversation)
+        ? '上游会话超出上下文限制。请去掉会话引用并重发完整历史，以便 LLMux 压缩。'
+        : apiProblem(code) ?? '上游不接受当前请求参数';
       lastError = { status, reason, target, compatibility: INCOMPATIBLE.has(code),
         body: errorBody(reason, 'invalid_request_error', code) };
     };
 
     try {
+      // Each candidate gets a fresh view of the original request. Compact tool
+      // history before its structured exchanges are encoded as plain text.
+      const chat = plan && client ? !reverse : endpoint === '/chat/completions';
+      const prepared = media.has(kind) ? { body } :
+        autoCompact(body, target, router.sources.get(target.provider).compact, chat);
+      const activePlan = plan && prepared.info ? prepareTools(plan.group, prepared.body, chat) : plan;
       const headers = upstreamHeaders(provider);
       if (form) headers.delete('content-type');
       const connect = async payload => {
         finishStep();
         attempts++;
         step = { provider: target.provider, model: target.model, api: endpoint.slice(1), start: performance.now() };
+        if (prepared.info) step.compact = prepared.info;
         trace.push(step);
         if (form) form.set('model', target.model);
         const reply = await fetch(joinUrl(provider.base_url, endpoint), {
@@ -201,8 +211,8 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
         return readUpstreamJSON(reply);
       };
       const request = async () => {
-        if (!plan) return connect(body);
-        const data = await runTools(plan, target, endpoint === '/responses', send);
+        if (!plan) return connect(prepared.body);
+        const data = await runTools(activePlan, target, endpoint === '/responses', send);
         if (data instanceof Response) return data;
         if (!reverse && (client || endpoint === '/chat/completions')) return chatResponse(Response.json(data), target, client ?? body, bridgeState);
         return stream ? toolsSSE(data) : Response.json(data);
@@ -346,6 +356,14 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
       return { response, target, attempts, buffer, payload, kind, latency: performance.now() - started };
     } catch (error) {
       if (clientSignal.aborted) return { aborted: true, attempts };
+      if (error.compactCode || error.toolInput) {
+        const reason = error.message;
+        trace.push({ provider: target.provider, model: target.model, api: endpoint.slice(1), reason,
+          local_rejection: true, ms: Math.round(performance.now() - started) });
+        lastError = { status: 400, reason, target, compatibility: true,
+          body: errorBody(reason, 'invalid_request_error', error.compactCode ?? 'invalid_tool_history') };
+        continue;
+      }
       if (error.toolOutput) {
         ac.abort();
         router.failure(target.key, error.message, kind, false);

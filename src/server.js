@@ -15,9 +15,11 @@ import { upstreamProblem } from './channels.js';
 import { mediaPaths, media, supports } from './models.js';
 import { localTools } from './tool-groups.js';
 
-export const VERSION = '0.5.0';
-const apiHelp = '请使用 OpenAI 兼容接口，Base URL 以 /v1 结尾。GET /v1/models，POST /v1/responses、/v1/chat/completions、/v1/embeddings、/v1/images/generations、/v1/audio/speech、/v1/audio/transcriptions 或 /v1/rerank。';
-const endpointPaths = /^\/(?:v1\/){0,2}(models|responses|chat\/completions|embeddings|images\/generations|audio\/(?:speech|transcriptions)|rerank)\/?$/;
+import { checkpoints, compactStream } from './compaction.js';
+
+export const VERSION = '0.5.1';
+const apiHelp = '请使用 OpenAI 兼容接口，Base URL 以 /v1 结尾。GET /v1/models，POST /v1/responses、/v1/responses/compact、/v1/chat/completions、/v1/embeddings、/v1/images/generations、/v1/audio/speech、/v1/audio/transcriptions 或 /v1/rerank。';
+const endpointPaths = /^\/(?:v1\/){0,2}(models|responses(?:\/compact)?|chat\/completions|embeddings|images\/generations|audio\/(?:speech|transcriptions)|rerank)\/?$/;
 const MAX_BODY = 16 * 1024 * 1024;
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const STATIC_ROUTES = {
@@ -127,6 +129,7 @@ function readJson(req, multipart = false) {
 export function createApp({ config, configPath, store }) {
   let cfg = configPath ? withProviderKeys({ ...config, providers: structuredClone(config.providers) }) : config;
   const adminKey = resolveAdminKey(cfg);
+  const processHistory = checkpoints(store);
   let router = new Router(cfg, store);
   let ready = cfg.auto_discover ? router.sync(false, { automatic: true }) : Promise.resolve();
   const startedAt = Date.now();
@@ -199,7 +202,29 @@ export function createApp({ config, configPath, store }) {
     const quota = store.reserve(keyInfo.id, ts);
     if (quota.error) return localError(429, quota.error, quota.code ?? 'daily_limit');
     try {
-      return await relay({ res, url, keyInfo, body, form: parsed.form, model, endpoint, stream, active, ts, quota, received });
+      let processed;
+      if (endpoint === '/responses' || endpoint === '/responses/compact') {
+        try {
+          processed = processHistory(body, model, keyInfo.id, endpoint === '/responses/compact');
+        } catch (e) {
+          if (e.compactCode) return localError(400, e.message, e.compactCode);
+          throw e;
+        }
+        if (processed.reply) {
+          if (!active.groups.get(model).some(t => t.category === 'language')) {
+            return localError(400, '仅对话模型支持上下文压缩。', 'invalid_compaction');
+          }
+          const ms = Math.round(performance.now() - received);
+          store.record({ request_id: requestId, key_id: keyInfo.id, key_name: keyInfo.name, model,
+            endpoint: url.pathname, status: 200, ok: true, stream, attempts: 0, cost_usd: 0, latency_ms: ms,
+            trace: [{ model, api: endpoint.slice(1), status: 200, ms, compact: processed.info }] });
+          const headers = { 'x-llmux-attempts': '0', 'x-llmux-compaction': 'local', 'cache-control': 'no-store' };
+          return stream ? sendRaw(res, 200, 'text/event-stream; charset=utf-8', compactStream(processed.reply), headers)
+            : sendJson(res, 200, processed.reply, headers);
+        }
+        if (processed.restored) res.setHeader('x-llmux-checkpoint', 'restored');
+      }
+      return await relay({ res, url, keyInfo, body: processed?.body ?? body, form: parsed.form, model, endpoint, stream, active, ts, quota, received });
     } finally { quota.release?.(); }
   }
 
@@ -253,6 +278,7 @@ export function createApp({ config, configPath, store }) {
     }
 
     const linkHeaders = { 'x-llmux-attempts': String(result.attempts) };
+    if (!result.error && trace.at(-1)?.compact) linkHeaders['x-llmux-compaction'] = trace.at(-1).compact.reason;
     if (result.bridged) linkHeaders['x-llmux-upstream-api'] = result.bridged;
     if (target) {
       const header = value => /^[\x20-\x7e]+$/.test(value) ? value : encodeURIComponent(value);
@@ -419,6 +445,17 @@ export function createApp({ config, configPath, store }) {
       } catch (e) {
         return sendJson(res, 400, jsonError(e.toolInput || /^找不到工具组|^请选择保存|^最多可配置/.test(e.message)
           ? e.message : '保存工具组失败，请检查配置'));
+      }
+    }
+    if (method === 'POST' && pathname === '/admin/compaction') {
+      const parsed = await readJson(req);
+      if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
+      try {
+        const { provider, compact } = parsed.value ?? {};
+        return sendJson(res, 200, { saved: true, compact: router.configureCompact(provider, compact) });
+      } catch (e) {
+        if (e.compactCode) return sendJson(res, 400, jsonError(e.message, 'invalid_request_error', e.compactCode));
+        throw e;
       }
     }
     if (method === 'POST' && pathname === '/admin/providers') {
@@ -624,7 +661,7 @@ export function createApp({ config, configPath, store }) {
     res.setHeader('content-security-policy', "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'");
     const url = URL.parse(req.url, 'http://localhost');
     if (!url) return sendJson(res, 400, jsonError('invalid request URL'));
-    // Some clients append /v1 themselves. Only normalize the four public
+    // Some clients append /v1 themselves. Only normalize the public
     // endpoints, before authentication. Never redirect a POST or alias admin.
     const match = endpointPaths.exec(url.pathname);
     if (match && (apiOnly || url.pathname.startsWith('/v1/'))) url.pathname = '/v1/' + match[1];
@@ -692,7 +729,7 @@ export function createApp({ config, configPath, store }) {
         });
       }
 
-      if (req.method === 'POST' && (pathname === '/v1/chat/completions' || mediaPaths.has(pathname.slice(3)) || pathname === '/v1/responses')) {
+      if (req.method === 'POST' && (pathname === '/v1/chat/completions' || mediaPaths.has(pathname.slice(3)) || pathname === '/v1/responses' || pathname === '/v1/responses/compact')) {
         return handleInference(req, res, url, keyInfo);
       }
 
