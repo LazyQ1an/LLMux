@@ -1,9 +1,10 @@
 const $ = selector => document.querySelector(selector);
 const $$ = selector => document.querySelectorAll(selector);
-const state = { tab: 'stats', days: 7, key: '', revision: 0, filter: null, page: 1, groupPage: 1, route: 'models', detail: null };
+const state = { tab: 'stats', logPage: 1, days: 7, key: '', revision: 0, filter: null, page: 1, groupPage: 1, route: 'models', detail: null };
 const storageKey = 'llmux_admin_key';
 
 const paths = {
+  logs: 'M6 3h12a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 8h8M8 12h8M8 16h4',
   chart: 'M4 4v16h16M9 15v-4m5 4V5m5 10V8',
   key: 'M15.5 8.5h.01M21 8.5a5.5 5.5 0 0 1-7 5.3L11 17H8v3H3v-5l7.2-7.1A5.5 5.5 0 0 1 21 8.5Z',
   route: 'M6 16V8m0 8c0-6 12-2 12-8M3 5a3 3 0 1 0 6 0 3 3 0 1 0-6 0m12 0a3 3 0 1 0 6 0 3 3 0 1 0-6 0M3 19a3 3 0 1 0 6 0 3 3 0 1 0-6 0',
@@ -203,6 +204,11 @@ function showLogin(message = '') {
   $('#query').value = '';
   localStorage.removeItem(storageKey);
   sessionStorage.removeItem(storageKey);
+  $('#log-search').value = $('#provider-filter').value = '';
+  $('#log-filter').value = 'all';
+  $('#trace-modal').close();
+  $('#mapping').close();
+  state.logPage = 1;
   $('#modal').close();
   $('#provider-modal').close();
   $('#tools-modal').close();
@@ -217,7 +223,7 @@ function showLogin(message = '') {
   $('#login-error').textContent = message;
   $('#login').hidden = false;
   $('#app').hidden = $('#tabs').hidden = $('#logout').hidden = true;
-  for (const id of ['stat-cards', 'chart', 'by-model', 'by-key', 'view-keys', 'upstreams', 'groups', 'requests']) {
+  for (const id of ['stat-cards', 'chart', 'by-model', 'by-key', 'view-keys', 'upstreams', 'groups', 'requests', 'log-list', 'trace-body', 'route-summary']) {
     $('#' + id).replaceChildren();
   }
   drawWaves();
@@ -237,8 +243,9 @@ async function login(key, remember) {
     $('#login-key').value = '';
     $('#login').hidden = true;
     $('#app').hidden = $('#tabs').hidden = $('#logout').hidden = false;
-    const tab = location.hash.slice(1);
-    switchTab(['keys', 'routes'].includes(tab) ? tab : 'stats');
+    const [tab, route] = location.hash.slice(1).split('/');
+    if (['providers', 'models', 'tools', 'checks'].includes(route)) state.route = route;
+    switchTab(['keys', 'routes', 'logs'].includes(tab) ? tab : 'stats');
   } catch (e) {
     showLogin(e.message);
   } finally {
@@ -320,8 +327,8 @@ function renderStats(data) {
   const t = data.totals;
   const rate = t.requests ? (t.successes / t.requests * 100).toFixed(1) + '%' : '—';
   $('#stat-cards').replaceChildren(
-    metric('activity', '请求总数', fmt(t.requests), `失败 ${fmt(t.errors)} 次`),
-    metric('success', '成功率', rate, `成功 ${fmt(t.successes)} 次`),
+    metric('activity', '请求总数', fmt(t.requests), `转发 ${fmt(t.requests - t.local)} · 本地拦截 ${fmt(t.local)}`),
+    metric('success', '成功率', rate, `成功 ${fmt(t.successes)} · 失败 ${fmt(t.errors)}`),
     metric('layers', '总 Token', fmt(t.total_tokens), `输入 ${fmt(t.prompt_tokens)} · 输出 ${fmt(t.completion_tokens)}`),
     metric('clock', '平均等待', t.avg_wait_ms != null ? ms(t.avg_wait_ms) : '—',
       t.measured ? fmt(t.measured) + ' 次成功输出 · 含回退等待' : '等待首次成功输出'),
@@ -331,6 +338,7 @@ function renderStats(data) {
   $('#cost-info').hidden = !prices.count && !prices.error && !t.cost_usd && !t.unpriced;
   $('#cost-info').replaceChildren(icon('layers'), el('span', 'muted', '估算费用'), el('b', '', cost(t)),
     fx && cost(t) !== '未计价' ? el('span', '', '≈ ¥' + (t.cost_usd * fx).toFixed(4)) : '',
+    el('span', 'muted', '缓存读取 ' + fmt(t.cached_tokens) + ' Token'),
     el('span', 'muted', [t.unpriced ? fmt(t.unpriced) + ' 条未计价' : '', prices.count ? 'Models.dev' : '价格未同步',
       prices.error || '', fx ? '1 USD ≈ ' + fmt(fx) + ' CNY' : '', prices.fx_error ? '汇率更新失败' : ''].filter(Boolean).join(' · ')));
   renderChart(data);
@@ -397,6 +405,8 @@ function renderKeys({ keys }) {
       fmt(k.today?.tokens) + (k.limits?.tokens ? ' / ' + fmt(k.limits.tokens) : '') + ' Token'),
     stack((k.today?.unpriced && !k.today?.usd ? '未计价' : usd(k.today?.usd ?? 0)) + (k.limits?.usd ? ' / ' + usd(k.limits.usd) : ''),
       k.today?.unpriced ? k.today.unpriced + ' 条未计价' : k.limits?.usd ? '每日预算' : '不限额'),
+    stack((k.active ?? 0) + ' / ' + (k.limits?.concurrent || '不限') + ' 并发',
+      (k.limits?.rpm || '不限') + ' 次 / 分钟'),
     time(k.last_used_at),
     el('div', 'actions', action('查看用量', () => filterKey(k)), action('编辑限额', () => editKey('rename', k)),
       action(k.disabled ? '启用' : '禁用', async e => {
@@ -412,10 +422,123 @@ function renderKeys({ keys }) {
       }), action('删除', () => editKey('delete', k), 'danger')),
   ]);
   $('#view-keys').replaceChildren(panel('访问密钥', `${keys.filter(k => !k.disabled).length} / ${keys.length} 已启用`,
-    table(['名称 / 前缀', '状态', '今日用量 / 上限', '今日估算 / 预算', '最近使用', '操作'], rows, '还没有 API 密钥，点击“创建密钥”开始接入。')));
+    table(['名称 / 前缀', '状态', '今日用量 / 上限', '今日估算 / 预算', '速率限制', '最近使用', '操作'], rows, '还没有 API 密钥，点击“创建密钥”开始接入。')));
 }
 
-const routable = t => t.eligible || t.via_responses;
+const types = { language: '对话', embeddings: '向量嵌入', images: '图片生成', speech: '语音合成',
+  transcriptions: '音频转写', rerank: '文本重排', realtime: '实时音频' };
+const isChat = () => /^(chat|responses)/.test($('#route-type').value);
+const nativeCheck = t => t.coding && (t.protocol === 'auto' || $('#route-type').value.startsWith(t.protocol));
+const bridgeLabel = t => t.bridge_family === 'chat' ? 'Chat' : 'Responses';
+
+function copyId(id) {
+  const button = action(icon('copy'), async () => {
+    try { await navigator.clipboard.writeText(id); toast('已复制 ' + id); }
+    catch { toast('无法访问剪贴板，请手动复制'); }
+  }, 'icon-btn copy-id');
+  button.title = '复制 ID';
+  button.setAttribute('aria-label', '复制 ' + id);
+  return button;
+}
+
+function viewTrace(r) {
+  const detail = $('#trace-body');
+  const attempts = r.trace ?? [];
+  const stamp = r.request_id ? el('div', 'row-id', el('code', '', r.request_id), copyId(r.request_id)) : '旧记录未分配请求 ID';
+  detail.replaceChildren(stamp, el('div', 'trace-info',
+    stack('请求模型', r.model), stack('调用密钥', r.key_name ?? '—'), stack('入口接口', r.endpoint),
+    stack('等待 / 总时长', (r.wait_ms == null ? '—' : ms(r.wait_ms)) + ' / ' + ms(r.latency_ms)),
+    stack('输入 / 输出', fmt(r.prompt_tokens) + ' / ' + fmt(r.completion_tokens)),
+    stack('缓存读取 / 费用', fmt(r.cached_tokens) + ' / ' + usd(r.cost_usd))),
+    el('h3', '', '转发记录'), el('p', 'muted', time(r.ts) + ' · ' + (r.error || '请求完成')),
+    !attempts.length ? el('p', 'muted', r.attempts === 0 ? '由 LLMux 本地拦截，未请求上游。' : '此版本未保存逐次记录。') :
+      el('ol', 'trace-list', attempts.map((a, i) => el('li', '', el('div', '',
+        el('b', '', a.provider + ' / ' + a.model), badge(a.status ? 'HTTP ' + a.status : '连接失败', a.reason ? 'warn' : 'ok')),
+        el('small', '', '/' + a.api + ' · ' + ms(a.ms) + (a.local_tool ? ' · 本地工具调用' : '') +
+          (a.reason ? ' · ' + a.reason : i < attempts.length - 1 ? ' · 继续请求' : ''))))),
+    el('small', 'muted', '流式尝试计时至首个有效事件。仅记录路由信息，不保存对话、工具参数或密钥内容。'));
+  $('#trace-modal').showModal();
+}
+$('#trace-close').onclick = () => $('#trace-modal').close();
+
+function renderLogs({ recent }) {
+  const { rows, count, pages, page } = recent;
+  const list = rows.map(r => [
+    stack(time(r.ts), r.key_name ?? '—'), stack(r.model, (r.endpoint ?? '—') + (r.stream ? ' · 流式' : '')),
+    stack(r.provider ?? '未转发', r.attempts != null ? r.attempts + ' 次尝试' : ''),
+    stack(badge((r.ok ? '成功 ' : r.attempts === 0 ? '拦截 ' : '失败 ') + (r.status ?? ''), r.ok ? 'ok' : 'warn'), r.error ?? ''),
+    stack(r.wait_ms != null ? ms(r.wait_ms) : '—', '总计 ' + ms(r.latency_ms)),
+    stack(fmt(r.total_tokens), usd(r.cost_usd)), action('详情', () => viewTrace(r)),
+  ]);
+  const content = [panel('调用记录', fmt(count) + ' 条记录', table(['时间 / 密钥', '模型 / 入口', '最终网关', '结果',
+    '等待输出', 'Token / 费用', '轨迹'], list, '所选时间范围内没有匹配的请求'))];
+  if (pages > 1) content.push(paging(page, pages, n => { state.logPage = n; refresh(); }));
+  $('#log-list').replaceChildren(...content);
+}
+
+let searchTimer;
+function logFilter() {
+  state.logPage = 1;
+  clearTimeout(searchTimer);
+  if (state.tab === 'logs') refresh();
+}
+$('#log-filter').onchange = logFilter;
+$('#log-search').oninput = () => { clearTimeout(searchTimer); searchTimer = setTimeout(logFilter, 320); };
+
+function editMapping(t) {
+  const modal = $('#mapping');
+  const type = $('#map-type');
+  const protocol = $('#map-protocol');
+  const save = $('#map-save');
+  $('#map-name').textContent = t.provider + ' / ' + t.upstream_model;
+  $('#map-group').disabled = !t.discovered;
+  $('#map-group').value = t.group;
+  $('#map-hint').textContent = t.discovered ? '仅将同一模型的不同名称放入同组，转发时保留上游原名。' : '此分组由配置文件管理。';
+  type.options[0].textContent = '自动识别';
+  type.value = t.type;
+  protocol.value = t.protocol;
+  type.onchange = () => { protocol.disabled = !['auto', 'language'].includes(type.value); };
+  type.onchange();
+  $('#map-priority').value = t.priority;
+  $('#map-error').textContent = '';
+  $('#map-close').onclick = () => modal.close();
+  modal.oncancel = e => { if (save.disabled) e.preventDefault(); };
+  $('#map-form').onsubmit = async e => {
+    e.preventDefault();
+    if (save.disabled) return;
+    if (!$('#map-priority').validity.valid) {
+      $('#map-error').textContent = '优先级应为 0 至 100 的整数';
+      return;
+    }
+    const group = $('#map-group').value.trim();
+    save.disabled = $('#map-close').disabled = true;
+    try {
+      await api('/admin/channel', 'POST', { key: t.key, action: 'configure', group, type: type.value,
+        protocol: protocol.disabled ? 'auto' : protocol.value, priority: Number($('#map-priority').value) });
+      modal.close();
+      toast('已更新渠道设置');
+      if (group !== t.group) state.detail = null;
+      if (type.value !== 'auto') $('#route-type').value = type.value === 'language' ? 'responses_stream' : type.value;
+      await refresh();
+    } catch (error) { $('#map-error').textContent = error.message; }
+    finally { save.disabled = $('#map-close').disabled = false; }
+  };
+  modal.showModal();
+}
+
+async function syncOne(button, provider) {
+  button.disabled = true;
+  button.textContent = '同步中…';
+  try {
+    const data = await api('/admin/discover', 'POST', { provider });
+    const p = data.providers[provider];
+    toast(p.error ? provider + ' · ' + explain(p.error) : provider + ' 已同步 ' + p.count + ' 个模型');
+    await refresh();
+  } catch (e) { toast(e.message); }
+  finally { button.textContent = '同步'; button.disabled = false; }
+}
+
+const routable = t => t.eligible || t.via_responses || t.via_chat;
 function updateSetup({ models, require_verified, require_coding, kind }) {
   const targets = models.flatMap(m => m.targets);
   const configured = targets.some(t => t.has_api_key);
@@ -484,28 +607,29 @@ function targetRow(t) {
   const q = t.quality;
   const c = t.coding ?? {};
   const blocked = q.status === 'blocked' || c.status === 'blocked';
-  const status = !t.has_api_key ? '缺少密钥' : q.disabled ? '已停用' : t.via_responses ? '经 Responses' :
-    t.paused_responses ? 'Responses 暂停' : c.paused ? '已暂停' : blocked ? '已隔离' :
+  const status = !t.has_api_key ? '缺少密钥' : q.disabled ? '已停用' : t.bridge_family ? bridgeLabel(t) + (t.bridge_coding?.paused ? ' 暂停' : ' 转接') :
+    t.category === 'realtime' ? '暂不支持' : !t.coding && !t.eligible ? '未开放' : !nativeCheck(t) && t.coding ? '协议受限' : c.paused ? '已暂停' : blocked ? '已隔离' :
     !t.eligible ? '待验证' : !t.ready ? '冷却中' : t.rank === 1 ? '首选' : '备用';
   const speed = speedInfo(t, true);
   const actions = el('div', 'actions');
-  const embedding = $('#route-type').value === 'embeddings';
+  const skipCheck = !nativeCheck(t);
+  if (!t.key.startsWith('@tools:')) actions.append(action('渠道设置', () => editMapping(t)));
+  if (t.bridge_family) actions.append(action('查看 ' + bridgeLabel(t), () => {
+    $('#route-type').value = t.bridge_family + '_stream';
+    refresh();
+  }));
   if (q.inherited) {
     actions.append(el('small', 'muted', '请先恢复原模型渠道'));
-  } else if (q.status === 'blocked' && (embedding || state.routes.require_coding || t.key.startsWith('@tools:'))) {
+  } else if (q.status === 'blocked' && (skipCheck || state.routes.require_coding || t.key.startsWith('@tools:'))) {
     actions.append(action('重置', e => channelAction(e.currentTarget, t, 'reset')));
-  } else if (t.has_api_key && !embedding && !q.disabled) {
-    if (!state.routes.require_coding && !t.key.startsWith('@tools:')) actions.append(action('基础', e => channelAction(e.currentTarget, t, 'check')));
+  } else if (t.has_api_key && !skipCheck && !q.disabled) {
+    if (!state.routes.require_coding && !t.key.startsWith('@tools:') && t.protocol !== 'responses') actions.append(action('基础', e => channelAction(e.currentTarget, t, 'check')));
     const test = (title, op) => {
       const button = action(title, e => channelAction(e.currentTarget, t, op));
       button.disabled = Boolean(c.checking || c.queued || state.routes.batch?.running);
       actions.append(button);
     };
-    if (t.via_responses || t.paused_responses) actions.append(action('查看 Responses', () => {
-      $('#route-type').value = 'responses_stream';
-      refresh();
-    }));
-    test(c.queued ? '已排队' : c.probing ? '正在检测…' : t.via_responses || t.paused_responses ? '测原生 Chat' : '测可用性', 'availability');
+    test(c.queued ? '已排队' : c.probing ? '正在检测…' : t.bridge_family ? '测原生接口' : '测可用性', 'availability');
     if (c.first_check) test('编程首测', 'coding');
     else if (!c.sampling) test(c.booked ? '取消预约' : '预约复检', c.booked ? 'unbook' : 'book');
     if (c.status === 'passed' || c.sampling || c.paused) {
@@ -514,15 +638,18 @@ function targetRow(t) {
   }
   if (!q.inherited) actions.append(action(q.disabled ? '恢复' : '停用', e => channelAction(e.currentTarget, t, q.disabled ? 'enable' : 'disable')));
   const stage = c.request_count === 2 ? '工具回传' : c.request_count === 1 ? '工具调用' : '质检';
-  const reason = q.status === 'blocked' ? q.reason : c.checking && !c.probing ? '编程质检中…' :
-    c.error ? '上次' + stage + '未完成 · ' + explain(c.error) : c.reason ?? q.reason ?? (embedding ? '无需对话质检' : '尚未验证此接口');
-  const checked = c.attempted_at ?? c.checked_at ?? q.checked_at;
+  const reason = q.status === 'blocked' ? q.reason : !t.coding ? t.category === 'realtime' ? '暂不支持实时音频连接' :
+    t.category === 'language' ? '请切换至对话接口查看' : types[t.category] + (t.eligible ? ' · 无需编程质检' :
+      t.type === 'auto' && t.category !== 'embeddings' ? ' · 在渠道设置中选择类型即可开放' : ' · 请切换至对应接口查看') :
+    !nativeCheck(t) ? '已指定 ' + t.protocol + ' 接口' : c.checking && !c.probing ? '编程质检中…' :
+    c.error ? '上次' + stage + '未完成 · ' + explain(c.error) : c.reason ?? (state.routes.require_coding ? null : q.reason) ?? (skipCheck ? '无需对话质检' : '尚未验证此接口');
+  const checked = c.attempted_at ?? c.checked_at ?? (state.routes.require_coding ? null : q.checked_at);
   const detail = [c.next_quality_at ? (c.booked ? '已预约 ' : '下次质检 ') + checkTime(c.next_quality_at) : '',
     !c.checking && !c.paused && c.error && c.status ? (c.status === 'passed' ? '保留上次通过' : '保留上次隔离') : '',
     !c.checking && c.request_count ? c.request_count + ' 次请求' : '',
     !c.checking && checked ? '上次 ' + checkTime(checked) : ''].filter(Boolean).join(' · ');
   return [
-    stack(t.provider, t.upstream_model), badge(status, status === '首选' ? 'warn' : routable(t) ? 'ok' : 'off'),
+    stack(t.provider, t.upstream_model + ' · 优先级 ' + t.priority), badge(status, status === '首选' ? 'warn' : routable(t) ? 'ok' : 'off'),
     speed, stack(reason, detail),
     stack(t.failures ? t.failures + ' 次失败' : time(t.last_ok_at), c.incident ?? t.last_error ?? ''), actions,
   ];
@@ -542,7 +669,7 @@ function explain(error) {
 
 function issue(t) {
   const c = t.coding ?? {};
-  return t.paused_responses || c.paused || c.status === 'blocked' || t.quality.status === 'blocked' || t.last_error ||
+  return t.bridge_coding?.paused || c.paused || c.status === 'blocked' || t.quality.status === 'blocked' || t.last_error ||
     (c.error && c.status !== 'passed') || (c.availability?.error && c.availability.checked_at >= (c.checked_at ?? 0));
 }
 const ordered = m => [...m.targets].sort((a, b) => (a.rank ?? Infinity) - (b.rank ?? Infinity));
@@ -553,13 +680,13 @@ function showGroup(name) {
 
 function updateBatchButton(items, inspect) {
   const kind = $('#route-type').value;
-  if (state.tab !== 'routes' || state.route === 'providers' || kind === 'embeddings') {
+  if (state.tab !== 'routes' || state.route === 'providers' || !isChat()) {
     $('#batch-first').hidden = $('#batch-start').hidden = true;
     return;
   }
   const unique = new Map();
   for (const t of items) {
-    if (t.has_api_key && !t.quality.disabled && t.quality.status !== 'blocked' && (!inspect || t.coding?.sampling)) {
+    if (nativeCheck(t) && t.has_api_key && !t.quality.disabled && t.quality.status !== 'blocked' && (!inspect || t.coding?.sampling)) {
       unique.set(t.key, t);
     }
   }
@@ -573,7 +700,7 @@ function updateBatchButton(items, inspect) {
   if (!inspect && first.length) bindBatch($('#batch-first'), '批量首测', first, 'coding');
 
   function bindBatch(button, label, keys, mode) {
-    button.disabled = busy;
+    button.disabled = busy || !keys.length;
     button.replaceChildren(icon(mode === 'coding' ? 'terminal' : 'activity'), label + ' · ' + keys.length);
     button.onclick = () => start(button, label, keys, mode);
   }
@@ -633,7 +760,8 @@ function renderGroups() {
   if (!state.routes || ['providers', 'tools'].includes(state.route)) return;
   const checks = state.route === 'checks';
   const selected = state.routes.models.find(m => m.model === state.detail);
-  $('#query').hidden = Boolean(selected);
+  $('#provider-filter').hidden = $('#query').hidden = Boolean(selected);
+  $('#route-summary').hidden = checks || Boolean(selected);
   $('#route-filter').hidden = Boolean(selected) || checks;
   $('#route-back').hidden = !selected;
   if (selected) {
@@ -644,32 +772,34 @@ function renderGroups() {
       const [name, status, speed, quality, last, buttons] = targetRow(t);
       const rate = t.price;
       const details = el('div', 'channel-grid', stack('业务延迟', speed),
-        stack(t.via_responses || t.paused_responses ? '原生 Chat 质检' : '质量检查', quality),
-        stack(t.paused_responses ? 'Responses 可用性' : t.via_responses ? '原生 Chat 可用性' : '可用性',
-          t.coding ? probeResult(t.paused_responses || t.coding) : '无需对话检测'), stack('最近成功 / 异常', last));
+        stack(t.bridge_family ? '原生接口质检' : '质量检查', quality),
+        stack(t.bridge_family ? bridgeLabel(t) + ' 转接 · 质检已通过' : '可用性',
+          t.coding ? probeResult(t.bridge_coding || t.coding) : '无需对话检测'), stack('最近成功 / 异常', last));
       return el('section', 'card channel', el('div', 'card-head', name, status), details,
         el('div', 'channel-foot', el('small', 'muted', rate
           ? '每百万 Token · 输入 ' + usd(rate.input) + ' / 输出 ' + usd(rate.output) +
             (rate.cache_read != null ? ' / 缓存读取 ' + usd(rate.cache_read) : '') + ' · ' + rate.source
           : '暂无匹配的参考价格'), buttons));
     });
-    $('#groups').replaceChildren(el('div', 'group-title', el('h2', '', selected.model),
+    $('#groups').replaceChildren(el('div', 'group-title', el('h2', '', selected.model), copyId(selected.model),
       el('span', 'muted', targets.filter(routable).length + ' / ' + targets.length + ' 可路由')), ...rows);
     return;
   }
   const query = $('#query').value.trim().toLowerCase();
   const mode = $('#route-filter').value;
-  const matching = m => m.model.toLowerCase().includes(query) ? m.targets :
-    m.targets.filter(t => t.key.toLowerCase().includes(query));
-  const matches = state.routes.models.filter(m => matching(m).length);
+  const provider = $('#provider-filter').value;
+  const matching = m => m.targets.filter(t => (!provider || provider === t.provider) &&
+    (isChat() ? ['language', 'realtime'].includes(t.category) : t.category === state.routes.kind) &&
+    (m.model.toLowerCase().includes(query) || t.key.toLowerCase().includes(query)));
+  const matches = state.routes.models.map(m => ({ ...m, targets: matching(m) })).filter(m => m.targets.length);
   const items = checks ? matches.flatMap(m => matching(m)
-    .filter(t => t.coding?.sampling || t.coding?.checking || t.coding?.booked || t.coding?.availability || issue(t) || t.coding?.attempted_at)
+    .filter(t => nativeCheck(t) && (t.coding?.sampling || t.coding?.checking || t.coding?.booked || t.coding?.availability || issue(t) || t.coding?.attempted_at))
     .map(t => ({ m, t }))).sort((a, b) => Boolean(issue(b.t)) - Boolean(issue(a.t)))
     : matches.filter(m => {
       const valid = m.targets.some(routable);
       if (mode === 'ready') return valid;
       if (mode === 'issues') return m.targets.some(issue);
-      if (mode === 'unverified') return !valid && m.targets.some(t => !t.coding?.status && !t.quality.disabled && !issue(t));
+      if (mode === 'unverified') return !valid && m.targets.some(t => nativeCheck(t) && !t.coding?.status && !t.quality.disabled && !issue(t));
       return true;
     }).sort((a, b) => Number(b.targets.some(routable)) - Number(a.targets.some(routable)));
   updateBatchButton(checks ? items.map(i => i.t) : items.flatMap(matching)
@@ -693,11 +823,13 @@ function renderGroups() {
     const eligible = ordered(m).filter(routable);
     const best = eligible[0];
     const count = m.targets.filter(issue).length;
-    return [action(m.model, () => showGroup(m.model), 'link model-link'),
+    const category = m.targets[0].category;
+    return [el('div', 'row-id', action(m.model, () => showGroup(m.model), 'link model-link'), copyId(m.model)),
       badge(eligible.length + ' / ' + m.targets.length + ' 可用', best ? 'ok' : 'off'),
       best ? best.provider : '—',
       best ? speedInfo(best) : '—',
-      best?.via_responses ? '经 Responses' : count ? count + ' 条需检查' : best ? (eligible.length === 1 ? '单一渠道' : m.strategy === 'fastest' ? '速度优先' : '指定顺序') : '待验证',
+      best?.bridge_family ? '经 ' + bridgeLabel(best) :
+        category !== 'language' ? types[category] + (category === 'realtime' ? ' · 暂不支持' : '') : count ? count + ' 条需检查' : best ? (eligible.length === 1 ? '单一渠道' : m.strategy === 'fastest' ? '速度优先' : '指定顺序') : '待验证',
       open(m.model)];
   });
   const headers = checks ? ['模型 / 网关', '状态', '编程质检', '可用性', '下次质检', '管理']
@@ -776,7 +908,7 @@ function editTools(group) {
   $('#tools-title').textContent = group ? '编辑工具组' : '新建工具组';
   name.value = group?.name ?? 'tools/';
   name.disabled = !!group;
-  const models = state.routes.models.filter(m => !m.tools).map(m => m.model).sort();
+  const models = state.routes.models.filter(m => !m.tools && m.targets.some(t => t.category === 'language')).map(m => m.model).sort();
   base.replaceChildren(new Option('选择基础模型', ''), ...models.map(id => new Option(id, id)));
   base.value = group?.base ?? '';
   $('#tools-prompt').value = group?.prompt ?? '';
@@ -826,7 +958,8 @@ function renderTools(data) {
       state.route = 'models';
       state.detail = group.name;
       state.groupPage = 1;
-      if ($('#route-type').value === 'embeddings') {
+      history.replaceState(null, '', '#routes');
+      if (!isChat()) {
         $('#route-type').value = 'chat';
         refresh();
       } else renderRoutes(data);
@@ -840,7 +973,7 @@ function renderTools(data) {
       } catch (e) { toast(e.message); }
     });
     const mode = data.kind.startsWith('chat') ? 'Chat' : 'Responses';
-    const status = !targets.length ? '基础模型暂不可用' : data.kind === 'embeddings' ? '仅支持对话' :
+    const status = !targets.length ? '基础模型暂不可用' : !isChat() ? '仅支持对话' :
       mode + ' · ' + targets.filter(routable).length + ' / ' + targets.length + ' 可路由';
     return el('section', 'card', el('div', 'section-title',
       stack(el('code', 'tool-name', group.name), group.base + ' · ' + status),
@@ -856,13 +989,39 @@ function renderTools(data) {
 
 let checkTimer;
 function renderRoutes(data) {
-  updateSetup(data);
+  if (isChat()) updateSetup(data);
   state.routes = data;
   batchStatus(data.batch);
   $('#batch-first').hidden = $('#batch-start').hidden = true;
   if (data.api_base) $('#base-url').textContent = data.api_base;
   const { models, providers } = data;
   const gateways = state.route === 'providers';
+  const selector = $('#provider-filter');
+  const current = selector.value;
+  if (JSON.stringify(Object.keys(providers)) !== selector.dataset.values) {
+    selector.dataset.values = JSON.stringify(Object.keys(providers));
+    selector.replaceChildren(new Option('全部网关', ''), ...Object.keys(providers).map(n => new Option(n, n)));
+    selector.value = Object.hasOwn(providers, current) ? current : '';
+  }
+  const available = models.filter(m => m.targets.some(routable));
+  const native = available.filter(m => m.targets.some(t => t.eligible));
+  const targets = models.flatMap(m => m.targets);
+  const scope = isChat() ? models.filter(m => m.targets.some(t => t.category === 'language')) :
+    models.filter(m => m.targets.some(t => t.category === data.kind));
+  const number = (label, value, note) => el('div', 'summary-stat', el('span', '', label),
+    el('div', '', el('strong', '', fmt(value)), el('small', '', note)));
+  $('#route-summary').replaceChildren(
+    number('可路由模型', available.length, '/ ' + scope.length + ' 个同类模型'),
+    number('原生可用', native.length, '个模型'),
+    number('仅转接可用', available.length - native.length, '个模型'),
+    number('可用渠道', targets.filter(routable).length, '/ ' + targets.filter(t => isChat() ? t.coding : t.category === data.kind).length + ' 条'));
+  $('#route-summary').hidden = state.route !== 'models' || Boolean(state.detail);
+  for (const option of $('#route-type').options) {
+    option.dataset.label ??= option.textContent;
+    const count = data.available?.[option.value.replace('_stream', '')];
+    const total = models.filter(m => m.targets.some(t => t.category === option.value)).length;
+    if (count != null) option.textContent = option.dataset.label + ' · ' + count + (total ? '/' + total : '');
+  }
   const checks = state.route === 'checks';
   const tools = state.route === 'tools';
   for (const b of $$('[data-route]')) b.setAttribute('aria-pressed', String(b.dataset.route === state.route));
@@ -874,9 +1033,10 @@ function renderRoutes(data) {
   const rows = Object.entries(providers).map(([name, p]) => [
     stack(name, p.base_url), p.discover ? p.count ?? '未同步' : '手动配置',
     p.probe_ms == null ? '—' : stack(ms(p.probe_ms), p.error ? '上次成功' : p.tries > 1 ? '第 ' + p.tries + ' 次成功' : ''),
-    stack(p.error ? explain(p.error) : p.synced_at ? '已同步' : '等待同步', time(p.synced_at)),
-    p.key_managed ? action(p.panel_managed ? '编辑网关' : p.has_api_key ? '更换密钥' : '填写密钥', () => editProvider(name, p))
-      : p.has_api_key ? badge('已配置', 'ok') : badge('缺少密钥', 'off'),
+    stack(p.error ? explain(p.error) : p.synced_at ? '已同步' : '等待同步', time(p.synced_at) + (p.next_sync ? ' · 下次 ' + checkTime(p.next_sync) : '')),
+    el('div', 'actions', p.discover && p.has_api_key ? action('同步', e => syncOne(e.currentTarget, name)) : '',
+      p.key_managed ? action(p.panel_managed ? '编辑网关' : p.has_api_key ? '更换密钥' : '填写密钥', () => editProvider(name, p))
+      : p.has_api_key ? badge('已配置', 'ok') : badge('缺少密钥', 'off')),
   ]);
   $('#upstreams').replaceChildren(el('div', 'section-title',
     stack('网关接入', '添加地址和密钥后自动同步，编程质检需单独发起。'), action('添加网关', () => editProvider(), 'primary')),
@@ -887,16 +1047,19 @@ function renderRoutes(data) {
     : checks ? '每天 08:00（' + data.check_timezone + '）启动编程质检。一键巡检只测可用性。业务故障立即复核，失败后每 5 小时复测。检测可能收费。'
       : data.require_coding ? (data.kind.startsWith('chat')
         ? '优先原生 Chat。标有「经 Responses」的渠道可自动转换对话和工具调用。此页检测针对原生 Chat。'
-        : '对话与 Responses 分开验证。上游接口通过编程质检后才可路由。') +
+        : '优先原生 Responses。经 Chat 转接时需发送完整历史，收到完整回复后再返回。') +
         (data.monitor_verified ? '通过后默认每天 08:00（' + data.check_timezone + '）质检，首测当天跳过。' : '')
         : data.require_verified ? '仅使用质检通过的对话渠道。' : '未质检渠道也可参与路由。';
   $('#route-note').textContent = tools ? '工具组会将工具定义和对话历史转为文本发给上游。客户端执行项目操作，LLMux 仅执行已勾选的内置工具。' :
+    !gateways && !checks && !isChat() ? '非对话接口不适用编程质检。图片、语音、转写和重排需在渠道设置中明确选择类型后开放。' :
     note + (!gateways && !checks ? ' 业务延迟从收到请求算到首次输出，含回退等待。无流量时不额外发请求。' : '');
   renderGroups();
   clearTimeout(checkTimer);
   const pending = data.batch?.running || data.daily_running || models.some(m => m.targets.some(t => t.coding?.checking));
-  checkTimer = setTimeout(() => {
-    if (state.tab === 'routes' && state.key) refresh();
+  checkTimer = setTimeout(function poll() {
+    if (state.tab !== 'routes' || !state.key) return;
+    if (document.querySelector('dialog[open]') || document.hidden) { checkTimer = setTimeout(poll, 5000); return; }
+    refresh();
   }, pending || state.detail ? 5000 : 30000);
 }
 
@@ -969,11 +1132,13 @@ async function refresh() {
   const [path, render] = {
     stats: [`/admin/stats?days=${state.days}&calendar=1${filter}`, renderStats],
     keys: ['/admin/keys', renderKeys],
+    logs: ['/admin/stats?logs=1&calendar=1&days=' + state.days + '&page=' + state.logPage +
+      '&result=' + $('#log-filter').value + '&q=' + encodeURIComponent($('#log-search').value.trim()), renderLogs],
     routes: ['/admin/models?kind=' + $('#route-type').value, renderRoutes],
   }[state.tab];
   const view = $('#view-' + state.tab);
   // Reserve the layout without showing results for a different key or interval.
-  if (view.dataset.loaded !== path) view.style.visibility = 'hidden';
+  view.setAttribute('aria-busy', 'true');
   $('#refresh').disabled = true;
   $('#load-error').textContent = '';
   try {
@@ -981,10 +1146,17 @@ async function refresh() {
     if (revision === state.revision) {
       render(data);
       view.dataset.loaded = path;
-      view.style.visibility = '';
+      view.removeAttribute('aria-busy');
     }
   } catch (e) {
-    if (revision === state.revision) $('#load-error').textContent = '加载失败，请刷新重试。' + e.message;
+    if (revision === state.revision) {
+      view.removeAttribute('aria-busy');
+      $('#load-error').textContent = '加载失败，仍显示上次结果。' + e.message;
+      if (state.tab === 'routes') {
+        clearTimeout(checkTimer);
+        checkTimer = setTimeout(() => { if (state.tab === 'routes' && state.key) refresh(); }, 10000);
+      }
+    }
   } finally {
     if (revision === state.revision) $('#refresh').disabled = false;
   }
@@ -999,10 +1171,10 @@ function switchTab(tab) {
     if (selected) $('#heading').textContent = btn.textContent;
     $('#view-' + btn.dataset.tab).hidden = !selected;
   }
-  $('#range-seg').hidden = tab !== 'stats';
+  $('#range-seg').hidden = !['stats', 'logs'].includes(tab);
   $('#create').hidden = tab !== 'keys';
   $('#discover').hidden = $('#reload-config').hidden = tab !== 'routes' || state.route !== 'providers';
-  history.replaceState(null, '', '#' + tab);
+  history.replaceState(null, '', '#' + tab + (tab === 'routes' && state.route !== 'models' ? '/' + state.route : ''));
   refresh();
 }
 
@@ -1013,6 +1185,7 @@ for (const btn of $$('[data-tab]')) btn.onclick = () => {
 };
 for (const btn of $$('[data-days]')) btn.onclick = () => {
   state.days = Number(btn.dataset.days);
+  state.logPage = 1;
   state.page = 1;
   for (const item of $$('[data-days]')) item.setAttribute('aria-pressed', String(item === btn));
   refresh();
@@ -1022,6 +1195,11 @@ $('#route-back').onclick = () => showGroup(null);
 $('#clear-filter').onclick = () => filterKey(null);
 for (const button of $$('[data-route]')) button.onclick = () => {
   state.route = button.dataset.route;
+  history.replaceState(null, '', '#routes' + (state.route === 'models' ? '' : '/' + state.route));
+  if (state.route === 'checks' && !isChat()) {
+    $('#route-type').value = 'responses_stream';
+    refresh();
+  }
   state.detail = null;
   state.groupPage = 1;
   $('#query').value = '';
@@ -1029,7 +1207,7 @@ for (const button of $$('[data-route]')) button.onclick = () => {
   if (state.routes) renderRoutes(state.routes);
 };
 $('#route-type').onchange = () => { state.groupPage = 1; refresh(); };
-$('#route-filter').onchange = () => { state.groupPage = 1; renderGroups(); };
+$('#provider-filter').onchange = $('#route-filter').onchange = () => { state.groupPage = 1; renderGroups(); };
 $('#query').oninput = () => { state.groupPage = 1; renderGroups(); };
 $('#discover').onclick = async () => {
   if (!await confirmAction('同步模型列表', '从已配置的网关读取模型列表并开放同步到的模型组？手动配置的同名分组会保留。')) return;

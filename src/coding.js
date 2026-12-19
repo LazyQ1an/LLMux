@@ -1,3 +1,4 @@
+import { supports } from './models.js';
 import { checkAvailability, checkCoding, failedBeforeSend, upstreamProblem } from './channels.js';
 import { targetId } from './latency.js';
 
@@ -99,7 +100,7 @@ export class CodingChecks {
 
   firstCheck(target, family) {
     const item = this.get(target, family);
-    return !item?.status && !item?.attempted_at && !item?.checked_at && !item?.last_attempt && !item?.error;
+    return supports(target, family) && !item?.status && !item?.attempted_at && !item?.checked_at && !item?.last_attempt && !item?.error;
   }
 
   book(target, family, booked) {
@@ -122,7 +123,7 @@ export class CodingChecks {
         const key = queue.shift();
         const slot = family + ':' + key;
         const target = this.router.targets.get(key);
-        if (!this.queued.delete(slot) || !target || this.busy(slot) || (mode === 'coding' && !this.firstCheck(target, family)) ||
+        if (!this.queued.delete(slot) || !target || !supports(target, family) || this.busy(slot) || (mode === 'coding' && !this.firstCheck(target, family)) ||
             this.router.quality(target).disabled ||
             this.router.quality(target).status === 'blocked' || !this.router.config.providers[target.provider].api_key) {
           job.skipped++;
@@ -162,7 +163,7 @@ export class CodingChecks {
     const sampling = Boolean(this.enabled(item));
     const quality = this.router.quality(target);
     const key = channel(target, family);
-    const active = !quality.disabled && quality.status !== 'blocked' && !!this.router.config.providers[target.provider].api_key;
+    const active = supports(target, family) && !quality.disabled && quality.status !== 'blocked' && !!this.router.config.providers[target.provider].api_key;
     const next_quality_at = active && (sampling || item?.booked)
       ? nextMorning(now, item?.attempted_at ?? item?.checked_at ?? item?.last_attempt) : null;
     const next_probe_at = active && sampling && item?.paused && item.status === 'passed' ? item.retry_at ?? null : null;
@@ -196,7 +197,7 @@ export class CodingChecks {
     const router = this.router;
     const providerConfig = router.config.providers[target.provider];
     const quality = router.quality(target);
-    if (router.retired || this.busy(key) || quality.disabled || quality.status === 'blocked' || !providerConfig.api_key) return;
+    if (!supports(target, family) || router.retired || this.busy(key) || quality.disabled || quality.status === 'blocked' || !providerConfig.api_key) return;
     let finish;
     this.probing.set(key, new Promise(resolve => { finish = resolve; }));
     try {
@@ -222,7 +223,7 @@ export class CodingChecks {
       if (item.status === 'passed') {
         if (!result.error) {
           Object.assign(patch, { paused: false, retry_at: null, incident: null });
-          router.recovered(target);
+          router.recovered(target, family);
         } else if (this.enabled(item)) {
           Object.assign(patch, { paused: true, retry_at: now + RETRY, incident: result.error });
           // A transport failure before sending the automatic probe leaves
@@ -244,7 +245,7 @@ export class CodingChecks {
     const providerConfig = router.config.providers[target.provider];
     const last = this.get(target, family);
     const quality = router.quality(target);
-    if (router.retired || this.busy(key) || !providerConfig.api_key || quality.disabled || quality.status === 'blocked' ||
+    if (!supports(target, family) || router.retired || this.busy(key) || !providerConfig.api_key || quality.disabled || quality.status === 'blocked' ||
         (!scheduled && !this.firstCheck(target, family))) return;
     if ((last?.attempted_at ?? last?.checked_at ?? last?.last_attempt ?? 0) >= new Date(started).setHours(0, 0, 0, 0)) return;
     this.pending.add(key);
@@ -266,7 +267,7 @@ export class CodingChecks {
       const sampling = previous?.opt_in ?? (this.enabled(previous) || (passed && router.config.monitor_verified));
       const paused = !passed && Boolean(previous?.paused || sampling);
       if (outcome.mismatch) router.blockMismatch(target);
-      if (passed && previous?.paused) router.recovered(target);
+      if (passed) router.recovered(target, family);
       return this.save(target, family, {
         ...outcome, ...attempt, sampling, opt_in: previous?.opt_in, scheduled, attempted_at: started, in_progress: undefined,
         availability: previous?.availability, awaiting_catalog: false,

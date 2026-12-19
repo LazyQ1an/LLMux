@@ -62,7 +62,7 @@ export function profile(input, router) {
   if (typeof name !== 'string' || !/^tools\/[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(name)) {
     invalid('工具组 ID 请使用 tools/ 前缀，后接字母、数字、点、横线或下划线');
   }
-  if (!router.has(base) || router.toolGroups.has(base) || base === name) invalid('请选择现有的普通模型组');
+  if (!router.groups.get(base)?.some(t => t.category === 'language') || router.toolGroups.has(base) || base === name) invalid('请选择现有的普通模型组');
   if (router.has(name) && !router.toolGroups.has(name)) invalid('此名称已由普通模型占用');
   if (typeof prompt !== 'string' || prompt.length > 8000 || typeof force !== 'boolean' ||
       !Array.isArray(client) || client.length > 128 || JSON.stringify(client).length > 131072 ||
@@ -173,7 +173,8 @@ function encode(plan, target, responses, result) {
 
 function parseCall(text, plan, final) {
   let payload;
-  try { payload = JSON.parse(text); } catch { /* Plain answers are allowed in auto mode. */ }
+  const fenced = /^\s*```(?:json)?\s*([\s\S]*?)\s*```\s*$/i.exec(text);
+  try { payload = JSON.parse(fenced?.[1] ?? text); } catch { /* Plain answers are allowed in auto mode. */ }
   if (!obj(payload) || !Object.hasOwn(payload, 'llmux_tool')) {
     if (!final && plan.required) malformed('模型未按要求调用工具');
     if (/^\s*(?:```(?:json)?\s*)?\{\s*"llmux_tool"/.test(text)) malformed('工具调用 JSON 不完整或含额外内容');
@@ -226,25 +227,27 @@ export async function runTools(plan, target, responses, send) {
 }
 
 export function toolsSSE(data) {
-  const item = data.output[0];
-  const call = item.type === 'function_call';
   const event = (type, extra) => ({ type: 'response.' + type, ...extra });
-  const point = { item_id: item.id, output_index: 0 };
-  const events = [
-    event('created', { response: { ...data, status: 'in_progress', output: [], usage: null } }),
-    event('output_item.added', { output_index: 0, item: { ...item, status: 'in_progress', ...(call ? { arguments: '' } : { content: [] }) } }),
-  ];
-  if (call) events.push(
-    event('function_call_arguments.delta', { ...point, delta: item.arguments }),
-    event('function_call_arguments.done', { ...point, arguments: item.arguments }));
-  else {
-    const part = item.content[0];
-    const pos = { ...point, content_index: 0 };
-    events.push(event('content_part.added', { ...pos, part: { ...part, text: '' } }),
-      event('output_text.delta', { ...pos, delta: part.text }), event('output_text.done', { ...pos, text: part.text }),
-      event('content_part.done', { ...pos, part }));
+  const events = [event('created', { response: { ...data, status: 'in_progress', output: [], usage: null } })];
+  for (const [output_index, item] of data.output.entries()) {
+    const point = { item_id: item.id, output_index };
+    const call = item.type === 'function_call';
+    events.push(event('output_item.added', { output_index, item: { ...item, status: 'in_progress',
+      ...(call ? { arguments: '' } : { content: [] }) } }));
+    if (call) events.push(
+      event('function_call_arguments.delta', { ...point, delta: item.arguments }),
+      event('function_call_arguments.done', { ...point, arguments: item.arguments }));
+    else for (const [content_index, part] of item.content.entries()) {
+      const field = part.type === 'refusal' ? 'refusal' : 'text';
+      const pos = { ...point, content_index };
+      events.push(event('content_part.added', { ...pos, part: { ...part, [field]: '' } }),
+        event(part.type + '.delta', { ...pos, delta: part[field] }),
+        event(part.type + '.done', { ...pos, [field]: part[field] }),
+        event('content_part.done', { ...pos, part }));
+    }
+    events.push(event('output_item.done', { output_index, item }));
   }
-  events.push(event('output_item.done', { output_index: 0, item }), event('completed', { response: data }));
+  events.push(event(data.status === 'incomplete' ? 'incomplete' : 'completed', { response: data }));
   return new Response(events.map((e, sequence_number) =>
     'event: ' + e.type + '\ndata: ' + JSON.stringify({ ...e, sequence_number }) + '\n\n').join(''),
   { headers: { 'content-type': 'text/event-stream' } });

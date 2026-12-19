@@ -8,15 +8,16 @@ import { loadConfig } from './config.js';
 import { Router } from './router.js';
 import { familyOf, scheduleMorning } from './coding.js';
 import { withProviderKeys, saveProviderKey, changeProvider } from './provider-keys.js';
-import { forwardRequest, errorBody, normalizeUsage } from './proxy.js';
+import { forwardRequest, errorBody, normalizeUsage, INPUT_ERRORS } from './proxy.js';
 
 import { Pricing, estimate } from './pricing.js';
 import { upstreamProblem } from './channels.js';
+import { mediaPaths, media, supports } from './models.js';
 import { localTools } from './tool-groups.js';
 
-export const VERSION = '0.4.0';
-const apiHelp = '请使用 OpenAI 兼容接口，Base URL 以 /v1 结尾。GET /v1/models，POST /v1/responses、/v1/chat/completions 或 /v1/embeddings。';
-const endpointPaths = /^\/(?:v1\/){0,2}(models|responses|chat\/completions|embeddings)\/?$/;
+export const VERSION = '0.5.0';
+const apiHelp = '请使用 OpenAI 兼容接口，Base URL 以 /v1 结尾。GET /v1/models，POST /v1/responses、/v1/chat/completions、/v1/embeddings、/v1/images/generations、/v1/audio/speech、/v1/audio/transcriptions 或 /v1/rerank。';
+const endpointPaths = /^\/(?:v1\/){0,2}(models|responses|chat\/completions|embeddings|images\/generations|audio\/(?:speech|transcriptions)|rerank)\/?$/;
 const MAX_BODY = 16 * 1024 * 1024;
 const PUBLIC_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'public');
 const STATIC_ROUTES = {
@@ -80,11 +81,11 @@ function validName(name) {
 
 function validLimits(value) {
   return value && typeof value === 'object' && !Array.isArray(value) && Object.entries(value).every(([k, v]) =>
-    ['requests', 'tokens', 'usd'].includes(k) && Number.isFinite(v) && v >= 0 &&
+    ['requests', 'tokens', 'usd', 'concurrent', 'rpm'].includes(k) && Number.isFinite(v) && v >= 0 &&
     v <= Number.MAX_SAFE_INTEGER && (k === 'usd' || Number.isSafeInteger(v)));
 }
 
-function readJson(req) {
+function readJson(req, multipart = false) {
   return new Promise((resolve) => {
     const chunks = [];
     let size = 0;
@@ -104,12 +105,19 @@ function readJson(req) {
       }
       chunks.push(c);
     });
-    req.on('end', () => {
+    req.on('end', async () => {
       if (settled) return;
       try {
+        if (multipart) {
+          const form = await new Response(Buffer.concat(chunks), { headers: { 'content-type': req.headers['content-type'] } }).formData();
+          if (form.getAll('model').length !== 1 || !(form.get('file') instanceof Blob) || form.get('stream') === 'true') {
+            return finish({ error: [400, '请提交单个 model、音频 file，暂不支持流式转写'] });
+          }
+          return finish({ value: { model: form.get('model') }, form });
+        }
         finish({ value: JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') });
       } catch {
-        finish({ error: [400, 'invalid JSON body'] });
+        finish({ error: [400, multipart ? 'invalid multipart body' : 'invalid JSON body'] });
       }
     });
     req.on('error', () => finish({ error: [400, 'request stream error'] }));
@@ -151,25 +159,34 @@ export function createApp({ config, configPath, store }) {
 
   async function handleInference(req, res, url, keyInfo) {
     const received = performance.now();
-    const parsed = await readJson(req);
+    const requestId = crypto.randomUUID();
+    res.setHeader('x-request-id', requestId);
+    const endpoint = url.pathname.slice('/v1'.length);
+    const parsed = await readJson(req, endpoint === '/audio/transcriptions');
     if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
     const body = parsed.value;
     if (!body || typeof body !== 'object' || Array.isArray(body)) {
       return sendJson(res, 400, jsonError('body must be a JSON object'));
     }
 
-    const model = body.model;
-    if (typeof model !== 'string' || !model.trim()) return sendJson(res, 400, jsonError('model must be a non-empty string'));
-    if (!router.has(model)) await ready;
+    if (typeof body.model !== 'string' || !body.model.trim()) return sendJson(res, 400, jsonError('model must be a non-empty string'));
+    if (!router.has(router.resolve(body.model))) await ready;
     if (res.destroyed) return;
     const active = router;
-    if (!active.has(model)) {
-      return sendJson(res, 404, jsonError(`model "${model}" is not configured`, 'invalid_request_error', 'model_not_found'));
-    }
-
-    const endpoint = url.pathname.slice('/v1'.length);
+    const model = active.resolve(body.model);
     const isChat = endpoint === '/chat/completions';
     const stream = (isChat || endpoint === '/responses') && body.stream === true;
+    const localError = (status, message, code) => {
+      store.record({ request_id: requestId, key_id: keyInfo.id, key_name: keyInfo.name, model: model.slice(0, 256),
+        endpoint: url.pathname, status, ok: false, stream, attempts: 0, error: message,
+        latency_ms: Math.round(performance.now() - received) });
+      return sendJson(res, status, jsonError(message, status === 429 ? 'insufficient_quota' : 'invalid_request_error', code),
+        { 'x-should-retry': 'false', 'x-llmux-attempts': '0' });
+    };
+    if (!active.has(model)) return localError(404, '未配置该模型，请从 /v1/models 选择可用的模型 ID', 'model_not_found');
+    if (mediaPaths.has(endpoint) && (body.stream === true || body.stream_format === 'sse')) {
+      return localError(400, '此接口仅支持非流式请求', 'unsupported_stream');
+    }
     if (isChat && stream) {
       if (body.stream_options == null) body.stream_options = {};
       if (typeof body.stream_options !== 'object' || Array.isArray(body.stream_options)) {
@@ -180,22 +197,24 @@ export function createApp({ config, configPath, store }) {
 
     const ts = Date.now();
     const quota = store.reserve(keyInfo.id, ts);
-    if (quota.error) return sendJson(res, 429, jsonError(quota.error, 'insufficient_quota', 'daily_limit'));
+    if (quota.error) return localError(429, quota.error, quota.code ?? 'daily_limit');
     try {
-      return await relay({ res, url, keyInfo, body, model, endpoint, stream, active, ts, quota, received });
+      return await relay({ res, url, keyInfo, body, form: parsed.form, model, endpoint, stream, active, ts, quota, received });
     } finally { quota.release?.(); }
   }
 
-  async function relay({ res, url, keyInfo, body, model, endpoint, stream, active, ts, quota, received }) {
+  async function relay({ res, url, keyInfo, body, form, model, endpoint, stream, active, ts, quota, received }) {
     const clientAc = new AbortController();
     res.on('close', () => {
       if (!res.writableEnded) clientAc.abort();
     });
 
+    const trace = [];
     const result = await forwardRequest({
+      trace, form,
       received,
       router: active,
-      priced: quota.limits?.usd ? id => pricing.rate(id) : null,
+      priced: quota.limits?.usd ? id => (!mediaPaths.has(endpoint) || endpoint === '/embeddings') && pricing.rate(id) : null,
       binding: endpoint === '/responses' && body.previous_response_id != null
         ? store.responseTarget(keyInfo.id, model, body.previous_response_id) : undefined,
       stream,
@@ -206,10 +225,11 @@ export function createApp({ config, configPath, store }) {
     });
 
     const baseRecord = {
+      request_id: res.getHeader('x-request-id'), trace,
       ts,
       key_id: keyInfo.id,
       key_name: keyInfo.name,
-      model,
+      model: body.model,
       endpoint: url.pathname,
       stream,
       attempts: result.attempts,
@@ -218,10 +238,14 @@ export function createApp({ config, configPath, store }) {
     let wait;
 
     const target = result.target ?? result.error?.target;
-    const record = (status, ok, error, usage) => store.record({
-      ...baseRecord, provider: target?.provider, upstream_model: target?.model,
-      status, ok, error, latency_ms: elapsed(), wait_ms: wait, ...usage, cost_usd: estimate(pricing.rate(target?.model), usage),
-    });
+    const record = (status, ok, error, usage) => {
+      if (trace.length && !ok && !trace.at(-1).reason) trace.at(-1).reason = error;
+      store.record({
+        ...baseRecord, provider: target?.provider, upstream_model: target?.model,
+        status, ok, error, latency_ms: elapsed(), wait_ms: wait, ...usage,
+        cost_usd: mediaPaths.has(endpoint) && endpoint !== '/embeddings' ? null : estimate(pricing.rate(target?.model), usage),
+      });
+    };
     if (result.aborted || clientAc.signal.aborted) {
       result.tracking?.end();
       result.cancel?.();
@@ -229,15 +253,14 @@ export function createApp({ config, configPath, store }) {
     }
 
     const linkHeaders = { 'x-llmux-attempts': String(result.attempts) };
-    if (result.bridged) linkHeaders['x-llmux-upstream-api'] = 'responses';
+    if (result.bridged) linkHeaders['x-llmux-upstream-api'] = result.bridged;
     if (target) {
       const header = value => /^[\x20-\x7e]+$/.test(value) ? value : encodeURIComponent(value);
       linkHeaders['x-llmux-provider'] = header(target.provider);
       linkHeaders['x-llmux-target'] = header(target.key);
     }
     if (result.error) {
-      if (!result.attempts || result.error.status >= 500) linkHeaders['x-should-retry'] = 'false';
-      if (result.error.status === 429 && !result.attempts) return sendRaw(res, 429, 'application/json', result.error.body, linkHeaders);
+      linkHeaders['x-should-retry'] = 'false';
       const { status, body } = result.error;
       sendRaw(res, status, 'application/json', body, linkHeaders);
       return record(status, false, result.error.reason ?? 'all targets failed');
@@ -248,7 +271,7 @@ export function createApp({ config, configPath, store }) {
     const success = responseId => {
       if (!firstChunk) wait = elapsed();
       active.success(target.key, result.kind, wait == null ? undefined : result.latency, elapsed(), wait);
-      if (endpoint === '/responses' && !target.tools && responseId && body.store !== false) {
+      if (endpoint === '/responses' && !result.bridged && !target.tools && responseId && body.store !== false) {
         store.rememberResponse(keyInfo.id, model, responseId, active.binding(target));
       }
     };
@@ -300,7 +323,7 @@ export function createApp({ config, configPath, store }) {
     } catch (error) {
       interrupted = true;
       bridgeMismatch = Boolean(error.mismatch);
-      bridgeInputError = result.bridged && ['unsupported_parameter', 'invalid_request_error', 'context_length_exceeded', 'invalid_value'].includes(error.apiCode);
+      bridgeInputError = result.bridged && INPUT_ERRORS.has(error.apiCode);
       result.cancel();
     } finally { clearTimeout(idleTimer); result.tracking.end(); }
     const end = tap.finish();
@@ -372,12 +395,13 @@ export function createApp({ config, configPath, store }) {
     if (method === 'GET' && pathname === '/admin/models') {
       if (!router.modelIds().length) await ready;
       const kind = url.searchParams.get('kind') ?? 'chat';
-      if (!['chat', 'chat_stream', 'responses', 'responses_stream', 'embeddings'].includes(kind)) {
+      if (!['chat', 'chat_stream', 'responses', 'responses_stream', ...media].includes(kind)) {
         return sendJson(res, 400, jsonError('unknown route type'));
       }
       return sendJson(res, 200, {
         models: router.snapshot(kind).map(m => ({ ...m, targets: m.targets.map(t =>
-          ({ ...t, price: pricing.rate(t.upstream_model) })) })),
+          ({ ...t, price: ['language', 'embeddings'].includes(t.category) ? pricing.rate(t.upstream_model) : null })) })),
+        available: Object.fromEntries(['chat', 'responses', ...media].map(f => [f, router.clientModels(f).length])),
         providers: router.providers(), require_verified: cfg.require_verified, monitor_verified: cfg.monitor_verified,
         probe_minutes: cfg.probe_minutes, pricing: pricing.info(), api_base: cfg.api_base, batch: router.coding.batch,
         require_coding: cfg.require_coding, kind, check_timezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
@@ -430,7 +454,13 @@ export function createApp({ config, configPath, store }) {
       }
     }
     if (method === 'POST' && pathname === '/admin/discover') {
-      await router.sync();
+      const parsed = await readJson(req);
+      if (parsed.error) return sendJson(res, parsed.error[0], jsonError(parsed.error[1]));
+      const provider = parsed.value?.provider;
+      if (provider !== undefined && (typeof provider !== 'string' || !router.sources.has(provider))) {
+        return sendJson(res, 400, jsonError('未找到指定的网关'));
+      }
+      await router.sync(false, { provider });
       return sendJson(res, 200, { models: router.modelIds().length, providers: router.providers() });
     }
     if (method === 'POST' && pathname === '/admin/batch') {
@@ -463,6 +493,15 @@ export function createApp({ config, configPath, store }) {
       const { key, action } = parsed.value ?? {};
       const target = router.targets.get(key);
       if (!target) return sendJson(res, 404, jsonError('unknown target'));
+      if (action === 'configure') {
+        if (checking()) return sendJson(res, 409, jsonError('请等待当前检测结束'));
+        try {
+          router.configureModel(target, parsed.value);
+          return sendJson(res, 200, { saved: true });
+        } catch (e) {
+          return sendJson(res, 400, jsonError(/^(请选择|只能映射)/.test(e.message) ? e.message : '保存渠道设置失败'));
+        }
+      }
       if (router.quality(target).inherited) return sendJson(res, 409, jsonError('请先处理原模型组的停用或隔离状态'));
       if (['coding', 'availability', 'sample_on', 'sample_off', 'book', 'unbook'].includes(action)) {
         const kind = parsed.value.kind ?? 'chat';
@@ -471,6 +510,7 @@ export function createApp({ config, configPath, store }) {
         }
         const family = familyOf(kind);
         const checks = router.coding;
+        if (!supports(target, family)) return sendJson(res, 400, jsonError('当前模型类型或指定协议与检测接口不符'));
         const state = checks.snapshot(target, family);
         if (!['sample_off', 'unbook'].includes(action)) {
           if (!cfg.providers[target.provider].api_key) return sendJson(res, 400, jsonError('缺少上游密钥'));
@@ -502,7 +542,7 @@ export function createApp({ config, configPath, store }) {
         return sendJson(res, 200, { sampling: enabled });
       }
       if (action === 'check') {
-        if (cfg.require_coding || target.tools) return sendJson(res, 400, jsonError('编程模式仅支持编程首测和每日复检'));
+        if (!supports(target, 'chat') || cfg.require_coding || target.tools) return sendJson(res, 400, jsonError('编程模式仅支持编程首测和每日复检'));
         try {
           return sendJson(res, 200, await router.check(target));
         } catch (e) {
@@ -554,7 +594,12 @@ export function createApp({ config, configPath, store }) {
       if ((query.has('key_id') && !/^(admin|[a-f0-9]{12})$/.test(keyId)) || !Number.isSafeInteger(page) || page < 1 || page > 1e8) {
         return sendJson(res, 400, jsonError('invalid key_id or page'));
       }
-      const stats = store.stats({ from, to, hourly: dates.length === 1, keyId, page });
+      const result = query.get('result') ?? 'all';
+      const search = (query.get('q') ?? '').trim();
+      if (!['all', 'error', 'success', 'local', 'multiple', 'upstream'].includes(result) || search.length > 128) {
+        return sendJson(res, 400, jsonError('不支持的日志筛选条件'));
+      }
+      const stats = store.stats({ from, to, hourly: dates.length === 1, keyId, page, result, search, logs: query.get('logs') === '1' });
       const range = { from: new Date(from).toISOString(), to: new Date(to).toISOString() };
       if (dates.length) range.dates = dates;
       return sendJson(res, 200, { range, ...stats, pricing: pricing.info() });
@@ -636,17 +681,18 @@ export function createApp({ config, configPath, store }) {
       if (pathname === '/v1/models' && req.method === 'GET') {
         if (!router.modelIds().length) await ready;
         const kind = url.searchParams.get('kind');
-        if (kind && !['chat', 'responses', 'embeddings'].includes(kind)) {
-          return sendJson(res, 400, jsonError('kind 仅支持 chat、responses 或 embeddings'));
+        if (kind && !['chat', 'responses', ...media].includes(kind)) {
+          return sendJson(res, 400, jsonError('不支持这个模型类型'));
         }
+        const budget = store.getKey(keyInfo.id)?.limits.usd;
         const created = Math.floor(startedAt / 1000);
         return sendJson(res, 200, {
           object: 'list',
-          data: router.clientModels(kind).map((id) => ({ id, object: 'model', created, owned_by: 'llmux' })),
+          data: router.clientModels(kind, budget ? t => ['language', 'embeddings'].includes(t.category) && pricing.rate(t.model) : null).map((id) => ({ id, object: 'model', created, owned_by: 'llmux' })),
         });
       }
 
-      if (req.method === 'POST' && (pathname === '/v1/chat/completions' || pathname === '/v1/embeddings' || pathname === '/v1/responses')) {
+      if (req.method === 'POST' && (pathname === '/v1/chat/completions' || mediaPaths.has(pathname.slice(3)) || pathname === '/v1/responses')) {
         return handleInference(req, res, url, keyInfo);
       }
 

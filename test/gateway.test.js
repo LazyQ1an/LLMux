@@ -78,14 +78,16 @@ test('timeout covers truncated JSON and time to first SSE bytes', async t => {
   }
 });
 
-test('a non-retryable status passes through without affecting route health', async t => {
+test('a non-retryable status is preserved without echoing private upstream data or affecting health', async t => {
   const { post, calls, app, summary } = await setup(t, (_, res) => {
     res.writeHead(422, { 'content-type': 'application/json' });
-    res.end('{"error":{"message":"invalid input"}}');
+    res.end('{"error":{"message":"invalid input: private-prompt"}}');
   });
   const res = await post({ model: 'fast' });
   assert.equal(res.status, 422);
-  assert.equal((await res.json()).error.message, 'invalid input');
+  const detail = (await res.json()).error;
+  assert.match(detail.message, /HTTP 422/);
+  assert.doesNotMatch(detail.message, /private-prompt/);
   assert.equal(calls.length, 1);
   assert.equal(app.router.snapshot()[0].targets[0].failures, 0);
   assert.equal(summary().errors, 1);
@@ -169,7 +171,7 @@ test('the first event deadline skips heartbeats when a fallback exists', async t
 test('cancelling a streamed request records 499 without cooling the target', async t => {
   const { post, calls, app, store } = await setup(t, (_, res) => {
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    res.write('data: {"choices":[]}\n\n');
+    res.write('data: {"choices":[{"delta":{"content":"first"}}]}\n\n');
   });
   const result = await post({ model: 'fast', stream: true });
   const reader = result.body.getReader();

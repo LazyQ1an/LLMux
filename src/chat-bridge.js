@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { matchesModel } from './channels.js';
+import { matchesModel, problemCode } from './channels.js';
 
 // Only the wire format changes. Never forward private client extensions or
 // silently discard an unsupported tool, image, or turn of conversation.
@@ -167,7 +167,7 @@ async function* deltas(response, target, state) {
     }
     if (event.error || r?.error || ['error', 'response.failed', 'response.cancelled'].includes(event.type) ||
         ['failed', 'cancelled'].includes(r?.status)) {
-      throw Object.assign(new Error('API error'), { apiCode: event.error?.code ?? r?.error?.code ?? event.code });
+      throw Object.assign(new Error('API error'), { apiCode: problemCode(event) });
     }
     const i = event.output_index ?? 0;
     const key = i + ':' + (event.content_index ?? 0);

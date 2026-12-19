@@ -14,6 +14,7 @@
       <div class="brand"><img src="/ui/logo.svg" alt="">LLMux<span id="ver"></span></div>
       <nav id="tabs" aria-label="管理面板" hidden>
         <button data-tab="stats"><i data-icon="chart"></i>用量概览</button>
+        <button data-tab="logs"><i data-icon="logs"></i>请求日志</button>
         <button data-tab="keys"><i data-icon="key"></i>API 密钥</button>
         <button data-tab="routes"><i data-icon="route"></i>模型路由</button>
       </nav>
@@ -113,6 +114,17 @@
         </div>
         <div id="requests" hidden></div>
       </div>
+      <div id="view-logs" class="view" hidden>
+        <div class="route-controls">
+          <input type="search" id="log-search" maxlength="128" placeholder="查找请求 ID、密钥名称、模型、网关或错误" aria-label="搜索请求日志">
+          <select id="log-filter" aria-label="筛选请求结果">
+            <option value="all">全部请求</option><option value="success">成功</option>
+            <option value="error">全部失败</option><option value="upstream">上游失败</option>
+            <option value="local">本地拦截</option><option value="multiple">多次尝试</option>
+          </select>
+        </div>
+        <div class="view" id="log-list"></div>
+      </div>
       <div id="view-keys" class="view" hidden></div>
       <div id="view-routes" class="view" hidden>
         <div class="route-tabs" role="group" aria-label="路由管理">
@@ -121,12 +133,14 @@
           <button data-route="providers" aria-pressed="false">上游网关</button>
           <button data-route="checks" aria-pressed="false">巡检与恢复</button>
         </div>
+        <div id="route-summary" hidden></div>
         <div id="upstreams" hidden></div>
         <div id="tool-groups" class="view" hidden></div>
         <div id="batch-status" class="card" hidden aria-live="polite"></div>
         <div class="route-controls" id="route-controls">
           <button id="route-back" hidden>← 返回列表</button>
           <input id="query" type="search" aria-label="查找模型或网关" placeholder="查找模型或网关">
+          <select id="provider-filter" aria-label="按网关筛选"><option value="">全部网关</option></select>
           <select id="route-filter" aria-label="筛选路由状态">
             <option value="all">全部状态</option>
             <option value="ready">可路由</option>
@@ -135,10 +149,14 @@
           </select>
           <select id="route-type" aria-label="查看不同接口的速度">
             <option value="chat">对话 · 总耗时</option>
-            <option value="chat_stream">对话 · 流式首块</option>
+            <option value="chat_stream">对话 · 首次输出</option>
             <option value="responses">Responses · 总耗时</option>
-            <option value="responses_stream">Responses · 流式首块</option>
-            <option value="embeddings">向量 · 总耗时</option>
+            <option value="responses_stream">Responses · 首次输出</option>
+            <option value="embeddings">向量嵌入</option>
+            <option value="images">图片生成</option>
+            <option value="speech">语音合成</option>
+            <option value="transcriptions">音频转写</option>
+            <option value="rerank">文本重排</option>
           </select>
         </div>
         <div id="groups" class="view"></div>
@@ -151,6 +169,34 @@
     <button id="endpoint" title="复制 API 地址"><i data-icon="terminal"></i><span id="base-url"></span><i data-icon="copy"></i></button>
   </footer>
 
+  <dialog id="trace-modal" class="card" aria-labelledby="trace-title">
+    <h2 id="trace-title">请求详情</h2>
+    <div id="trace-body"></div>
+    <div class="actions"><button type="button" class="primary" id="trace-close">关闭</button></div>
+  </dialog>
+  <dialog id="mapping" class="card" aria-labelledby="map-title">
+    <form id="map-form" novalidate>
+      <h2 id="map-title">渠道设置</h2>
+      <div id="map-name" class="muted"></div>
+      <div class="form-grid">
+        <label>模型组 ID<input id="map-group" maxlength="200" placeholder="留空使用自动分组" autocomplete="off"></label>
+        <small id="map-hint"></small>
+        <label>模型类型<select id="map-type">
+          <option value="auto">自动识别</option><option value="language">对话</option><option value="embeddings">向量嵌入</option>
+          <option value="images">图片生成</option><option value="speech">语音合成</option>
+          <option value="transcriptions">音频转写</option><option value="rerank">文本重排</option>
+        </select></label>
+        <label>上游对话接口<select id="map-protocol">
+          <option value="auto">自动选择</option><option value="chat">仅 Chat Completions</option>
+          <option value="responses">仅 Responses</option>
+        </select></label>
+        <label>优先级<input type="number" min="0" max="100" step="1" id="map-priority" required></label>
+        <small>0–100，数值高的优先，同级按实测速度选择。固定顺序的分组遵循配置文件。图片、语音、转写和重排需明确选择类型才会开放，未经编程质检，可能产生费用。</small>
+      </div>
+      <p class="error" role="alert" id="map-error"></p>
+      <div class="actions"><button id="map-close" type="button">取消</button><button class="primary" id="map-save">保存设置</button></div>
+    </form>
+  </dialog>
   <dialog id="modal" class="card" aria-labelledby="modal-title">
     <form id="key-form" novalidate>
       <h2 id="modal-title"></h2>
@@ -159,11 +205,13 @@
         <input id="key-name" type="text" placeholder="例如 production" maxlength="100" autocomplete="off">
       </label>
       <fieldset id="key-limits">
-        <legend>每日限额</legend>
+        <legend>频率与每日限额</legend>
+        <label>最大并发<input type="number" min="0" step="1" data-limit="concurrent" placeholder="不限"></label>
+        <label>每分钟请求<input type="number" min="0" step="1" data-limit="rpm" placeholder="不限"></label>
         <label>请求次数<input type="number" min="0" step="1" data-limit="requests" placeholder="不限"></label>
         <label>Token 总数<input type="number" min="0" step="1" data-limit="tokens" placeholder="不限"></label>
         <label>估算费用 · USD<input type="number" min="0" step="any" data-limit="usd" placeholder="不限"></label>
-        <small>按服务器当地时间午夜重置。留空或 0 表示不限。Token 和费用按已完成的请求判断，可能超出预算。设置费用上限后，缺少定价的模型会被拦截。</small>
+        <small>并发按在途请求计算，每分钟统计最近 60 秒。每日用量按服务器当地时间午夜重置。留空或 0 表示不限。Token 和费用按已完成的请求判断，可能超出预算。设置费用上限后，缺少定价的模型会被拦截。</small>
       </fieldset>
       <div id="key-reveal" hidden>
         <code id="modal-key"></code>

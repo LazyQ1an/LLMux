@@ -1,9 +1,14 @@
-import { apiProblem, failedBeforeSend, matchesModel, readUpstreamJSON, upstreamHeaders, upstreamProblem } from './channels.js';
+import { randomUUID } from 'node:crypto';
+import { responsesToChat, responsesReply } from './responses-bridge.js';
+import { mediaPaths, media, supports } from './models.js';
+import { apiProblem, failedBeforeSend, matchesModel, problemCode, readUpstreamJSON, upstreamHeaders, upstreamProblem } from './channels.js';
 import { chatToResponses, chatResponse } from './chat-bridge.js';
 import { prepareTools, runTools, toolsSSE } from './tool-groups.js';
 
 const RETRY_STATUS = new Set([401, 402, 403, 404, 408, 429]);
-const INPUT_ERRORS = new Set(['context_length_exceeded', 'unsupported_parameter', 'invalid_request_error', 'invalid_value']);
+const INCOMPATIBLE = new Set(['context_length_exceeded', 'unsupported_parameter', 'unsupported_tool']);
+export const INPUT_ERRORS = new Set([...INCOMPATIBLE, 'invalid_request_error', 'invalid_value', 'invalid_tool_history',
+  'previous_response_not_found', 'content_filter']);
 const HTTP_CAUSE = {
   401: '上游密钥无效', 402: '上游额度不足', 403: '上游拒绝访问', 404: '上游找不到模型或接口',
   408: '上游请求超时', 429: '上游限流或额度不足', 502: '上游代理异常', 503: '上游服务不可用', 504: '上游网关超时',
@@ -19,9 +24,9 @@ export function joinUrl(base, endpoint) {
 
 function unavailable(router, model, kind) {
   const group = router.ranked(model, kind);
-  const families = kind.startsWith('chat') ? ['chat', 'responses'] : kind.startsWith('responses') ? ['responses'] : [];
+  const families = kind.startsWith('chat') ? ['chat', 'responses'] : kind.startsWith('responses') ? ['responses', 'chat'] : [];
   const enabled = group.filter(t => t.providerConfig.api_key && !t.quality.disabled && t.quality.status !== 'blocked');
-  const checks = enabled.flatMap(t => families.map(f => router.coding.snapshot(t, f)));
+  const checks = enabled.flatMap(t => families.filter(f => supports(t, f)).map(f => router.coding.snapshot(t, f)));
   const affected = checks.filter(c => c.paused && c.status === 'passed');
   const paused = affected.length > 0;
   const causes = [...new Set((paused ? affected : checks).map(c => c.incident || c.error || (c.status === 'blocked' && c.reason))
@@ -32,7 +37,10 @@ function unavailable(router, model, kind) {
     Number.isFinite(next) ? '计划于 ' + new Date(next).toLocaleString('zh-CN', {
       timeZoneName: 'short', hourCycle: 'h23', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit',
     }) + ' 复测可用性' : '请联系管理员复测可用性';
-  const reason = !group.some(t => t.providerConfig.api_key) ? '上游尚未配置密钥' :
+  const mismatched = !checks.length && enabled.length && !media.has(kind);
+  const reason = media.has(kind) && !group.some(t => t.category === kind && (t.type === kind || kind === 'embeddings'))
+    ? '模型类型不匹配或尚未开放此接口，请管理员确认渠道类型' :
+    mismatched ? '该模型不支持此对话接口，请检查渠道类型和指定协议' : !group.some(t => t.providerConfig.api_key) ? '上游尚未配置密钥' :
     !enabled.length ? '该模型的渠道已停用或隔离' : paused ? '上游网关状态异常，已通过编程质检的渠道暂时停用，' + schedule :
       '该模型没有通过所需质检的渠道';
   const detail = causes.length ? '。最近检测结果为' + causes.join('、') : '';
@@ -48,15 +56,15 @@ function unavailable(router, model, kind) {
 
 export async function forwardRequest(options) {
   const { router, model, endpoint, body, stream, clientSignal, priced } = options;
-  const kind = endpoint === '/embeddings' ? 'embeddings' :
+  const kind = mediaPaths.get(endpoint) ??
     (endpoint === '/responses' ? 'responses' : 'chat') + (stream ? '_stream' : '');
   const group = router.toolGroups.get(model);
   if (group) {
     try {
-      if (kind === 'embeddings') throw new Error('工具组不支持向量请求');
+      if (media.has(kind)) throw new Error('工具组不支持向量或音视频等非对话请求');
       options = { ...options, plan: prepareTools(group, body, endpoint === '/chat/completions') };
     } catch (e) {
-      const reason = e.toolInput || kind === 'embeddings' ? e.message : '工具组请求格式无效';
+      const reason = e.toolInput || media.has(kind) ? e.message : '工具组请求格式无效';
       return { attempts: 0, error: { status: 400, reason,
         body: errorBody(reason, 'invalid_request_error', 'unsupported_tool_request') } };
     }
@@ -70,9 +78,11 @@ export async function forwardRequest(options) {
         'invalid_request_error', 'previous_response_route_unavailable'),
     } };
   }
-  const bridgeKind = stream ? 'responses_stream' : 'responses';
-  const compatible = endpoint === '/chat/completions'
-    ? router.candidates(model, bridgeKind).filter(t => router.canBridgeChat(t)) : [];
+  const reverse = endpoint === '/responses';
+  const bridgeKind = (reverse ? 'chat' : 'responses') + (stream ? '_stream' : '');
+  const canBridge = t => reverse ? router.canBridgeResponses(t) : router.canBridgeChat(t);
+  const compatible = media.has(kind) || body.previous_response_id != null ? [] :
+    router.candidates(model, bridgeKind).filter(canBridge);
   if (!targets.length && !compatible.length) return unavailable(router, model, kind);
   const allowed = t => !priced || priced(t.model);
   targets = targets.filter(allowed);
@@ -82,44 +92,74 @@ export async function forwardRequest(options) {
   let native;
   if (targets.length) {
     native = await dispatch(options, targets, kind, fallback.length > 0);
-    if (!native?.error || native.error.status < 500 || clientSignal.aborted) return native;
+    if (!native?.error || (native.error.status < 500 && !native.error.compatibility) || clientSignal.aborted) return native;
   }
-  const verified = fallback.filter(t => router.canBridgeChat(t));
+  const verified = fallback.filter(canBridge);
   if (!verified.length) return native ?? unavailable(router, model, kind);
   let converted;
-  try { converted = chatToResponses(body); }
+  try { converted = options.plan ? body : reverse ? responsesToChat(body) : chatToResponses(body); }
   catch (error) {
-    const reason = '此模型需通过 Responses 兼容 Chat。' + error.message;
+    const reason = (reverse ? '此模型需通过 Chat 兼容 Responses。' : '此模型需通过 Responses 兼容 Chat。') + error.message;
     return native ?? { attempts: 0, error: { status: 400, reason,
-      body: errorBody(reason, 'invalid_request_error', 'unsupported_chat_request') } };
+      body: errorBody(reason, 'invalid_request_error', reverse ? 'unsupported_responses_request' : 'unsupported_chat_request') } };
   }
-  const result = await dispatch({ ...options, body: converted, endpoint: '/responses', client: body },
+  const result = await dispatch({ ...options, body: converted, endpoint: reverse ? '/chat/completions' : '/responses', reverse, client: body },
     verified, bridgeKind);
   result.attempts += native?.attempts ?? 0;
-  result.bridged = true;
+  result.bridged = reverse ? 'chat/completions' : 'responses';
   return result;
+}
+
+// Some upstreams answer a streaming request with one JSON document. Preserve
+// the client's requested wire format, with the full wait measured as latency.
+function bufferedEvents(data, endpoint, body) {
+  if (endpoint === '/responses' && data.output?.length && data.output.every(o =>
+    o?.type === 'function_call' || (o?.type === 'message' && Array.isArray(o.content)))) {
+    const output = data.output.map(o => ({ ...o, id: o.id || (o.type === 'message' ? 'msg_' : 'fc_') + randomUUID() }));
+    return toolsSSE({ ...data, output, status: data.status ?? 'completed' });
+  }
+  if (endpoint !== '/chat/completions' || !Array.isArray(data.choices) ||
+      !data.choices.length || !data.choices.every(c => c?.message)) return;
+  const header = { id: data.id ?? 'chatcmpl-' + randomUUID(), model: data.model,
+    object: 'chat.completion.chunk', created: data.created ?? Math.floor(Date.now() / 1000) };
+  const events = [data.choices.map(({ index, message }, i) => ({ index: index ?? i, finish_reason: null,
+    delta: { ...message, tool_calls: message.tool_calls?.map((call, j) => ({ ...call, index: j })) } })),
+    data.choices.map((c, i) => ({ index: c.index ?? i, delta: {},
+      finish_reason: c.finish_reason ?? (c.message.tool_calls?.length ? 'tool_calls' : 'stop') }))];
+  const frames = events.map(choices => ({ ...header, choices }));
+  if (data.usage && body.stream_options?.include_usage !== false) frames.push({ ...header, choices: [], usage: data.usage });
+  return new Response(frames.map(f => 'data: ' + JSON.stringify(f) + '\n\n').join('') + 'data: [DONE]\n\n',
+    { headers: { 'content-type': 'text/event-stream; charset=utf-8' } });
 }
 
 // No response bytes have been sent downstream here. Finish buffering JSON or
 // wait for the first SSE data line before committing to a target.
-async function dispatch({ router, model, endpoint, body, stream, clientSignal, client, plan, received }, targets, kind, hasFallback = false) {
+async function dispatch({ router, model, endpoint, body, stream, clientSignal, client, reverse, plan, form, received, trace = [] }, targets, kind, hasFallback = false) {
   let attempts = 0;
   let lastError;
 
   for (const [index, target] of targets.entries()) {
     if (clientSignal.aborted) return { aborted: true, attempts };
-    if (client ? !router.canBridgeChat(target) : !router.eligible(target, kind)) continue;
+    const routable = () => client ? (reverse ? router.canBridgeResponses(target) : router.canBridgeChat(target))
+      : router.eligible(target, kind);
+    if (!routable()) continue;
     const provider = target.providerConfig;
     const ac = new AbortController();
     const normalTimeout = target.timeout_ms ?? provider.timeout_ms ?? router.config.timeout_ms;
-    const timeout = stream && (index + 1 < targets.length || hasFallback) && router.config.first_byte_timeout_ms
+    const timeout = stream && !plan && !reverse && (index + 1 < targets.length || hasFallback) && router.config.first_byte_timeout_ms
       ? Math.min(normalTimeout, router.config.first_byte_timeout_ms) : normalTimeout;
     const timer = setTimeout(() => ac.abort(), timeout);
     const signal = AbortSignal.any([ac.signal, clientSignal]);
     const started = performance.now();
     const tracking = router.latency.begin(target.key, kind, received);
     let streaming = false;
-    attempts++;
+    let step;
+    const finishStep = reason => {
+      if (!step) return;
+      step.ms = Math.round(performance.now() - step.start);
+      delete step.start;
+      if (reason) step.reason = reason;
+    };
 
     const rejectUpstream = (reason, quarantine = false) => {
       ac.abort();
@@ -129,22 +169,32 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
     };
     // Some gateways wrap a request error in a successful JSON or SSE response.
     // An incompatible parameter or long history shouldn't trigger paid recovery.
-    const rejectInput = code => {
+    const rejectInput = (code, status = 400) => {
       ac.abort();
       const reason = apiProblem(code) ?? '上游不接受当前请求参数';
-      lastError = { status: 400, reason, target, body: errorBody(reason, 'invalid_request_error', code) };
+      lastError = { status, reason, target, compatibility: INCOMPATIBLE.has(code),
+        body: errorBody(reason, 'invalid_request_error', code) };
     };
 
     try {
       const headers = upstreamHeaders(provider);
-      const connect = payload => fetch(joinUrl(provider.base_url, endpoint), {
-        method: 'POST', headers, signal, redirect: 'error',
-        body: JSON.stringify({ ...payload, model: target.model }),
-      });
+      if (form) headers.delete('content-type');
+      const connect = async payload => {
+        finishStep();
+        attempts++;
+        step = { provider: target.provider, model: target.model, api: endpoint.slice(1), start: performance.now() };
+        trace.push(step);
+        if (form) form.set('model', target.model);
+        const reply = await fetch(joinUrl(provider.base_url, endpoint), {
+          method: 'POST', headers, signal, redirect: 'error',
+          body: form ?? JSON.stringify({ ...payload, model: target.model }),
+        });
+        step.status = reply.status;
+        return reply;
+      };
       const bridgeState = {};
-      let turns = 0;
       const send = async payload => {
-        if (turns++) attempts++;
+        if (step) step.local_tool = true;
         const reply = await connect(payload);
         if (!reply.ok) return reply;
         if (reply.headers.get('content-type')?.includes('text/html')) return reply;
@@ -154,7 +204,7 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
         if (!plan) return connect(body);
         const data = await runTools(plan, target, endpoint === '/responses', send);
         if (data instanceof Response) return data;
-        if (client || endpoint === '/chat/completions') return chatResponse(Response.json(data), target, client ?? body, bridgeState);
+        if (!reverse && (client || endpoint === '/chat/completions')) return chatResponse(Response.json(data), target, client ?? body, bridgeState);
         return stream ? toolsSSE(data) : Response.json(data);
       };
       let upstream;
@@ -163,12 +213,12 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
         // Prefer fast failover. Only the last route can reconnect once, still
         // inside its original timeout, before any HTTP request was sent.
         if (plan || hasFallback || index + 1 < targets.length || signal.aborted || !failedBeforeSend(error) ||
-            (client ? !router.canBridgeChat(target) : !router.eligible(target, kind))) throw error;
-        attempts++;
+            !routable()) throw error;
+        step.reason = upstreamProblem(error);
         upstream = await request();
       }
       const { status } = upstream;
-      if (RETRY_STATUS.has(status) || status >= 500) {
+      if (RETRY_STATUS.has(status) || status === 405 || status >= 500) {
         // A failing upstream may leave its error body open indefinitely.
         const reason = (HTTP_CAUSE[status] ?? '上游服务异常') + ' (HTTP ' + status + ')';
         router.failure(target.key, reason, kind);
@@ -180,7 +230,9 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
         rejectUpstream('上游返回网页，预期为 API 响应');
         continue;
       }
-      const response = client && !plan && upstream.ok ? await chatResponse(upstream, target, client, bridgeState) : upstream;
+      const response = client && !plan && upstream.ok
+        ? reverse ? await responsesReply(upstream, target, client) : await chatResponse(upstream, target, client, bridgeState)
+        : upstream;
       const type = response.headers.get('content-type')?.toLowerCase() ?? '';
       if (response.ok && stream && !type.includes('application/json')) {
         const reader = response.body.getReader();
@@ -205,13 +257,19 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
             rejectUpstream('上游流未在前 1 MiB 内返回有效数据');
             continue;
           }
-          if (tap.failed && !tap.content) {
-            if (tap.inputError) rejectInput(tap.inputError);
-            else rejectUpstream(tap.malformed ? '上游流式响应格式错误' : tap.problem ?? '上游流在输出前报告失败');
-            continue;
-          }
           if (tap.mismatch) {
             rejectUpstream('上游返回模型不匹配', true);
+            continue;
+          }
+          if (tap.failed && !tap.content) {
+            if (tap.inputError) {
+              rejectInput(tap.inputError);
+              if (!lastError.compatibility) break;
+            } else if (tap.incomplete) {
+              rejectInput('invalid_request_error');
+              break;
+            }
+            else rejectUpstream(tap.malformed ? '上游流式响应格式错误' : tap.problem ?? '上游流在输出前报告失败');
             continue;
           }
           const firstChunk = chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
@@ -223,13 +281,28 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
         }
       }
       const buffer = Buffer.from(await response.arrayBuffer());
-      if (status === 400 && index < targets.length - 1) {
-        let code;
-        try { code = JSON.parse(buffer.toString('utf8'))?.error?.code; } catch { /* Keep original error. */ }
-        if (code === 'context_length_exceeded') {
-          lastError = { status, body: buffer, reason: 'context length exceeded', target };
+      if (!response.ok) {
+        let detail;
+        try { detail = JSON.parse(buffer.toString('utf8')); } catch { /* Never echo an upstream error page. */ }
+        const code = problemCode(detail, status);
+        if (code && !INPUT_ERRORS.has(code)) {
+          rejectUpstream(apiProblem(code));
           continue;
         }
+        if (code) {
+          rejectInput(code, status);
+          if (!lastError.compatibility) break;
+          continue;
+        }
+        const reason = '上游拒绝请求 (HTTP ' + status + ')，请检查接口、模型参数和工具历史';
+        lastError = { status, reason, target, body: errorBody(reason, 'invalid_request_error', 'upstream_rejected') };
+        break;
+      }
+      if (kind === 'speech' && (/^audio\//.test(type) || type.startsWith('application/octet-stream')) && buffer.length) {
+        return { response, target, attempts, buffer, kind, latency: performance.now() - started };
+      }
+      if (kind === 'transcriptions' && /^text\/(?:plain|vtt)/.test(type) && buffer.length) {
+        return { response, target, attempts, buffer, kind, latency: performance.now() - started };
       }
       let payload;
       if (response.ok) {
@@ -241,8 +314,23 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
           continue;
         }
         if (payload.error || (endpoint === '/responses' && payload.status === 'failed')) {
-          if (INPUT_ERRORS.has(payload.error?.code)) rejectInput(payload.error.code);
-          else rejectUpstream(apiProblem(payload.error?.code) ?? '上游在成功状态码中返回错误');
+          const code = problemCode(payload);
+          if (INPUT_ERRORS.has(code)) {
+            rejectInput(code);
+            if (!lastError.compatibility) break;
+          } else rejectUpstream(apiProblem(code) ?? '上游在成功状态码中返回错误');
+          continue;
+        }
+        if ((endpoint === '/chat/completions' && Array.isArray(payload.choices) && !payload.choices.length) ||
+            (endpoint === '/responses' && (payload.status === 'cancelled' ||
+              (payload.status === 'completed' && Array.isArray(payload.output) && !payload.output.length)))) {
+          rejectUpstream('上游未返回有效输出');
+          continue;
+        }
+        if (kind === 'speech' || (kind === 'images' && !payload.data?.length) ||
+            (kind === 'rerank' && !Array.isArray(payload.results ?? payload.data)) ||
+            (kind === 'transcriptions' && typeof payload.text !== 'string')) {
+          rejectUpstream('上游返回的内容与请求接口不符');
           continue;
         }
         if (!matchesModel(target, payload.model)) {
@@ -250,12 +338,17 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
           continue;
         }
       }
+      if (stream && !client && !plan) {
+        const events = bufferedEvents(payload, endpoint, body);
+        if (events) return { response: events, target, attempts, buffer: Buffer.from(await events.arrayBuffer()),
+          payload, kind, latency: performance.now() - started };
+      }
       return { response, target, attempts, buffer, payload, kind, latency: performance.now() - started };
     } catch (error) {
       if (clientSignal.aborted) return { aborted: true, attempts };
       if (error.toolOutput) {
         ac.abort();
-        router.failure(target.key, error.message);
+        router.failure(target.key, error.message, kind, false);
         lastError = { status: 502, reason: error.message, target };
         continue;
       }
@@ -265,6 +358,7 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
       }
       if (INPUT_ERRORS.has(error.apiCode)) {
         rejectInput(error.apiCode);
+        if (!lastError.compatibility) break;
         continue;
       }
       const timedOut = ac.signal.aborted;
@@ -278,6 +372,7 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
         target,
       };
     } finally {
+      finishStep(clientSignal.aborted ? '客户端断开' : lastError?.target === target ? lastError.reason : null);
       if (!streaming) tracking.end();
       clearTimeout(timer);
     }
@@ -326,6 +421,7 @@ export function createUsageTap(target) {
     if (!data) return;
     if (data === '[DONE]') {
       hasData = true;
+      if (!content && !done) failed = true;
       done = true;
       return;
     }
@@ -336,28 +432,24 @@ export function createUsageTap(target) {
       const visibleItem = item => item?.type === 'function_call' || item?.content?.some?.(part => part?.text || part?.refusal);
       if (delta?.content || delta?.refusal || delta?.tool_calls?.length || delta?.function_call ||
           (['response.output_text.delta', 'response.refusal.delta', 'response.function_call_arguments.delta',
-            'response.reasoning_summary_text.delta'].includes(chunk?.type) && chunk.delta) ||
+            'response.audio.delta'].includes(chunk?.type) && chunk.delta) ||
+          (chunk?.type === 'response.output_text.done' && chunk.text) ||
           (chunk?.type === 'response.output_item.added' && chunk.item?.type === 'function_call') ||
           (chunk?.type === 'response.output_item.done' && visibleItem(chunk.item)) ||
           (chunk?.type === 'response.completed' && chunk.response?.output?.some?.(visibleItem))) output = true;
-      if (!output && delta?.role && !choice.finish_reason && !chunk.error) {
-        if (target && !matchesModel(target, chunk.model)) mismatch = true;
-        return;
-      }
-      if (chunk?.type === 'response.created' || chunk?.type === 'response.in_progress') {
-        if (target && !matchesModel(target, chunk?.response?.model)) mismatch = true;
-        return;
-      }
-      hasData = true;
-      if (!chunk?.error && !['error', 'response.failed'].includes(chunk?.type)) content = true;
+      if (output) content = true;
       if (typeof chunk?.response?.id === 'string') responseId = chunk.response.id;
       if (target && !matchesModel(target, chunk?.model ?? chunk?.response?.model)) mismatch = true;
       if (chunk?.type === 'response.incomplete') incomplete = true;
-      if (chunk?.type === 'response.completed') done = true;
-      const code = chunk?.error?.code ?? chunk?.response?.error?.code ?? chunk?.code;
+      if (chunk?.type === 'response.completed') {
+        done = true;
+        if (!output && Array.isArray(chunk.response?.output) && !chunk.response.output.length) failed = true;
+      }
+      const code = chunk?.error || chunk?.response?.error || chunk?.type === 'error' ? problemCode(chunk) : undefined;
       problem ??= apiProblem(code);
       if (INPUT_ERRORS.has(code)) inputError = code;
-      if (chunk?.error || ['error', 'response.failed', 'response.incomplete'].includes(chunk?.type)) failed = true;
+      if (chunk?.error || chunk?.response?.error || ['error', 'response.failed', 'response.incomplete', 'response.cancelled'].includes(chunk?.type)) failed = true;
+      hasData = output || failed || mismatch || done;
       const current = chunk?.usage ?? chunk?.response?.usage;
       if (current) usage = current;
     } catch {

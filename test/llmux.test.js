@@ -241,12 +241,13 @@ test('LLMux end-to-end', async (t) => {
 
   await t.test('usage stats aggregate by model, key and day', async () => {
     const stats = await (await fetch(`${base}/admin/stats?days=1`, { headers: admin })).json();
-    assert.equal(stats.totals.requests, 4);
-    assert.equal(stats.totals.errors, 0);
+    assert.equal(stats.totals.requests, 5);
+    assert.equal(stats.totals.errors, 1);
+    assert.equal(stats.totals.local, 1);
     assert.equal(stats.totals.prompt_tokens, 10 + 10 + 9 + 3);
     assert.equal(stats.totals.completion_tokens, 5 + 5 + 4);
     assert.equal(stats.totals.total_tokens, 15 + 15 + 13 + 3);
-    assert.equal(stats.by_model.length, 1);
+    assert.equal(stats.by_model.length, 2);
     assert.equal(stats.by_model[0].model, 'chat');
     assert.equal(stats.by_model[0].requests, 4);
     assert.equal(stats.by_key[0].key_name, 't2');

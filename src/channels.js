@@ -36,6 +36,7 @@ export function upstreamProblem(error) {
     case 'API error': return apiProblem(error.apiCode) ?? '上游返回错误事件';
     case 'Upstream metadata too large': return '上游响应过大';
     case 'Empty catalog': return '返回空列表，已保留上次模型';
+    case 'No models': return '上游未返回可用模型，请检查密钥权限或模型列表地址';
     case 'Invalid model list':
     case 'Missing model IDs': return '模型列表格式错误';
     default: return '上游请求失败';
@@ -51,16 +52,39 @@ export function apiProblem(code) {
     case 'model_not_found': return '上游找不到模型或未授权';
     case 'context_length_exceeded': return '输入超过上游上下文长度';
     case 'unsupported_parameter': return '上游不支持请求参数';
+    case 'unsupported_tool': return '上游不支持所请求的工具或工具选择方式';
+    case 'invalid_tool_history': return '工具调用和返回结果未对应，请发送完整的调用历史';
+    case 'invalid_request_error': return '上游不接受当前请求格式，请检查接口、消息和参数';
+    case 'invalid_value': return '上游不接受参数值，请检查请求参数';
+    case 'previous_response_not_found': return '上游无法续接该会话，请改发完整历史';
+    case 'content_filter': return '上游内容策略拒绝了本次请求';
+    case 'model_unavailable': return '上游当前无法提供该模型';
     case 'server_error': return '上游服务内部错误';
   }
 }
 
+// Inspect free-form errors locally, but only persist and return known codes.
+export function problemCode(data, status) {
+  const err = data?.error ?? data?.response?.error ?? data;
+  const code = err?.code ?? err?.type;
+  if (apiProblem(code) && code !== 'invalid_request_error') return code;
+  const message = (typeof err === 'string' ? err : typeof err?.message === 'string' ? err.message : '').slice(0, 2048);
+  if (status === 413 || /context (?:length|window)|too many (?:input )?tokens|input (?:is )?too long|上下文.{0,8}(超|长)/i.test(message)) return 'context_length_exceeded';
+  if (/no tool (?:call|output)|missing.{0,20}tool_call_id|tool.{0,16}must be followed/i.test(message)) return 'invalid_tool_history';
+  if (/previous_response_id.{0,50}(?:not found|does not exist)/i.test(message)) return 'previous_response_not_found';
+  if (/content[_ ](?:filter|policy)|safety policy/i.test(message)) return 'content_filter';
+  if (/(?:tools?|function calling).{0,30}(?:not supported|unsupported)|(?:does not support|unsupported).{0,30}(?:tools?|function calling)/i.test(message)) return 'unsupported_tool';
+  if (/unsupported (?:parameter|value|argument)|unknown parameter|unrecognized request argument|is not supported with this model/i.test(message)) return 'unsupported_parameter';
+  if (/no available channel|model.{0,30}(?:not found|not available)|无可用渠道|模型不存在/i.test(message)) return 'model_unavailable';
+  return apiProblem(code) ? code : undefined;
+}
+
 function checked(value) {
   if (value?.error || value?.status === 'failed' || ['response.failed', 'error'].includes(value?.type)) {
-    const apiCode = value.error?.code ?? value.response?.error?.code ?? value.code;
+    const apiCode = problemCode(value);
     throw Object.assign(new Error('API error'), { apiCode });
   }
-  if (value?.type === 'response.incomplete' || value?.status === 'incomplete') throw new Error('Incomplete response');
+  if (['response.incomplete', 'response.cancelled'].includes(value?.type) || ['incomplete', 'cancelled'].includes(value?.status)) throw new Error('Incomplete response');
   return value;
 }
 
@@ -98,12 +122,38 @@ export async function readUpstreamJSON(res, limit = 8 * 1024 * 1024) {
   }
   const text = Buffer.concat(chunks).toString('utf8');
   if (res.headers.get('content-type')?.includes('text/event-stream')) {
+    const items = new Map();
+    let initial;
     for (const line of text.split('\n')) {
       if (!line.startsWith('data:')) continue;
       const data = line.slice(5).trim();
       if (!data || data === '[DONE]') continue;
       const event = checked(JSON.parse(data));
-      if (event.type === 'response.completed') return checked(event.response);
+      if (event.type === 'response.created') initial = event.response;
+      const i = event.output_index ?? 0;
+      const item = items.get(i);
+      if (event.type === 'response.output_item.added' || event.type === 'response.output_item.done') {
+        items.set(i, event.item);
+      } else if (event.type === 'response.function_call_arguments.delta' && item?.type === 'function_call') {
+        item.arguments = (item.arguments ?? '') + event.delta;
+      } else if (event.type === 'response.function_call_arguments.done' && item) {
+        item.arguments = event.arguments;
+      } else if (['response.output_text.delta', 'response.output_text.done'].includes(event.type)) {
+        const message = item ?? { type: 'message', content: [] };
+        if (message.type !== 'message') continue;
+        message.content ??= [];
+        const index = event.content_index ?? 0;
+        if (!Number.isInteger(index) || index < 0 || index > 1024) throw new Error('Incomplete response');
+        const part = message.content[index] ??= { type: 'output_text', text: '' };
+        part.text = event.text ?? (part.text + event.delta);
+        items.set(i, message);
+      } else if (event.type === 'response.completed') {
+        const result = checked(event.response);
+        if (!result) throw new Error('Incomplete response');
+        if (!result.model && initial?.model) result.model = initial.model;
+        if (!result.output?.length && items.size) result.output = [...items.values()];
+        return result;
+      }
     }
     throw new Error('Incomplete response');
   }
@@ -112,9 +162,12 @@ export async function readUpstreamJSON(res, limit = 8 * 1024 * 1024) {
 
 export async function listModels(provider) {
   const data = await upstreamJSON(provider, '/models', undefined, Math.min(provider.timeout_ms ?? 15000, 15000));
-  if (!Array.isArray(data?.data)) throw new Error('Invalid model list');
-  const ids = data.data.map(m => m?.id).filter(id => typeof id === 'string' && id.trim() && !/[\x00-\x1f]/.test(id));
-  if (!ids.length && data.data.length) throw new Error('Missing model IDs');
+  const list = Array.isArray(data) ? data : data?.data ?? data?.models;
+  if (!Array.isArray(list)) throw new Error('Invalid model list');
+  const ids = list.map(m => typeof m === 'string' ? m : m?.id ?? m?.name)
+    .filter(id => typeof id === 'string' && id.trim() && id.length <= 512 && !/[\x00-\x1f\x7f]/.test(id) &&
+      !(provider.api_key.length >= 8 && id.includes(provider.api_key)) && !/^(?:sk-|Bearer\s)/i.test(id)).map(id => id.trim());
+  if (!ids.length && list.length) throw new Error('Missing model IDs');
   return [...new Set(ids)].sort();
 }
 
@@ -123,7 +176,7 @@ export async function listModels(provider) {
 export function matchesModel(target, reported) {
   if (!reported || typeof reported !== 'string') return true;
   const aliases = target.providerConfig.aliases;
-  const canonical = id => Object.hasOwn(aliases, id) ? aliases[id] : id;
+  const canonical = id => (Object.hasOwn(aliases, id) ? aliases[id] : id).toLowerCase();
   const expected = canonical(target.model);
   return canonical(reported) === expected || canonical(reported.replace(/-\d{4}-\d\d-\d\d$/, '')) === expected;
 }

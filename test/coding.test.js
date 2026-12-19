@@ -570,6 +570,289 @@ const successEvent = (output, model = 'model') => ({
 const reply = text => ({ type: 'message', content: [{ type: 'output_text', text }] });
 const hello = { model: 'agent', messages: [{ role: 'user', content: 'hi' }] };
 
+test('JSON-only gateways still return SSE to streaming clients for both interfaces', async t => {
+  const { request, store } = await gateway(t, ({ url, body }, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    if (url.endsWith('responses')) return res.end(JSON.stringify(successEvent([reply('hello')]).response));
+    res.end(JSON.stringify({ model: body.model, choices: [{ index: 0, message: { role: 'assistant',
+      tool_calls: [{ type: 'function', id: 'tool', function: { name: 'lookup', arguments: '{}' } }] } }],
+      usage: { prompt_tokens: 12, completion_tokens: 6 } }));
+  });
+  const a = await request('/v1/chat/completions', { ...hello, stream: true });
+  assert.match(a.headers.get('content-type'), /text\/event-stream/);
+  const chunks = await a.text();
+  assert.match(chunks, /"name":"lookup"/);
+  assert.match(chunks, /"finish_reason":"tool_calls"/);
+  assert.match(chunks, /\[DONE\]/);
+  const b = await request('/v1/responses', { model: 'agent', input: 'hi', stream: true });
+  assert.match(b.headers.get('content-type'), /text\/event-stream/);
+  const events = await b.text();
+  assert.match(events, /response.output_text.delta/);
+  assert.match(events, /response.completed/);
+  const totals = store.stats({ from: 0, to: Date.now() + 1 }).totals;
+  assert.equal(totals.total_tokens, 77);
+  assert.equal(totals.measured, 2);
+});
+
+test('a stream that never sends user-visible output is a failure, even with DONE', async t => {
+  const { request, store } = await gateway(t, (_, res) => bridgeStream(res, [
+    { choices: [{ delta: { role: 'assistant' } }] }, { choices: [] },
+  ]));
+  const result = await request('/v1/chat/completions', { ...hello, stream: true });
+  assert.equal(result.status, 502);
+  assert.equal((await result.json()).error.code, 'upstream_unavailable');
+  assert.equal(store.stats({ from: 0, to: Date.now() + 1 }).totals.successes, 0);
+});
+
+test('non-retryable SSE history errors stay local to the request and do not reach the next provider', async t => {
+  const { request, requests } = await gateway(t, (_, res) => bridgeStream(res, [
+    { type: 'error', error: { type: 'invalid_request_error', message: 'missing tool_call_id: do-not-return-this' } },
+  ]));
+  const result = await request('/v1/chat/completions', { ...hello, stream: true });
+  assert.equal(result.status, 400);
+  const {error} = await result.json();
+  assert.equal(error.code, 'invalid_tool_history');
+  assert.doesNotMatch(error.message, /do-not-return/);
+  assert.equal(requests.length, 1);
+});
+
+
+test('media is opt-in, unpriced and excluded from chat probes, audio and multipart are preserved', async t => {
+  const sent = [];
+  const base = await local(t, http.createServer(async (req, res) => {
+    const bytes = [];
+    for await (const chunk of req) bytes.push(chunk);
+    const raw = Buffer.concat(bytes);
+    if (req.url === '/audio/transcriptions') {
+      const form = await new Response(raw, { headers: { 'content-type': req.headers['content-type'] } }).formData();
+      sent.push({ model: form.get('model'), file: await form.get('file').text(), lang: form.get('language') });
+      return res.end('{"text":"hello"}');
+    }
+    sent.push(JSON.parse(raw.toString()));
+    if (req.url === '/audio/speech') {
+      res.writeHead(200, { 'content-type': 'audio/mpeg' });
+      return res.end(Buffer.from([0, 7, 255, 0]));
+    }
+    if (req.url === '/rerank') return res.end('{"results":[{"index":1}]}');
+    res.end('{"data":[{"b64_json":"example"}]}');
+  }));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'llmux-audio-'));
+  t.after(() => fs.rmSync(dir, { force: true, recursive: true }));
+  const configPath = path.join(dir, 'config.json');
+  fs.writeFileSync(configPath, JSON.stringify({ admin_key: 'demo', providers: { p: { base_url: base, api_key: 'demo' } },
+    require_coding: true, models: { photo: 'p/image-1', sound: 'p/voice-tts', text: 'p/audio-asr', sort: 'p/vendor-reranker', live: 'p/realtime' } }));
+  const store = new Store(':memory:');
+  t.after(() => store.close());
+  const app = createApp({ config: loadConfig(configPath), store });
+  const origin = await local(t, app.server);
+  const post = (path, data, key = 'demo') => fetch(origin + path, { method: 'POST',
+    headers: { authorization: 'Bearer ' + key }, body: data instanceof FormData ? data : JSON.stringify(data) });
+  assert.equal((await post('/v1/images/generations', { model: 'photo' })).status, 400);
+  assert.deepEqual(app.router.clientModels(), []);
+  for (const [key, type] of [['image-1', 'images'], ['voice-tts', 'speech'], ['audio-asr', 'transcriptions'], ['vendor-reranker', 'rerank']]) {
+    const settings = { key: 'p/' + key, action: 'configure', type };
+    assert.equal((await post('/admin/channel', settings)).status, 200);
+    assert.equal((await post('/admin/channel', { ...settings, action: 'coding' })).status, 400);
+    assert.equal((await post('/admin/channel', { ...settings, action: 'availability' })).status, 400);
+  }
+  assert.equal(sent.length, 0);
+  assert.equal(app.router.clientModels().length, 4);
+  assert.deepEqual(app.router.clientModels('chat'), []);
+  assert.equal((await post('/v1/images/generations', { model: 'photo', prompt: 'a tree' })).status, 200);
+  const audio = await post('/v1/audio/speech', { model: 'sound', input: 'hello' });
+  assert.equal(audio.headers.get('content-type'), 'audio/mpeg');
+  assert.deepEqual([...new Uint8Array(await audio.arrayBuffer())], [0, 7, 255, 0]);
+  const form = new FormData();
+  form.set('model', 'text');
+  form.set('language', 'en');
+  form.set('file', new Blob(['test audio']), 'test.wav');
+  assert.equal((await (await post('/v1/audio/transcriptions', form)).json()).text, 'hello');
+  assert.deepEqual(sent[2], { model: 'audio-asr', file: 'test audio', lang: 'en' });
+  assert.equal((await post('/v1/rerank', { model: 'sort', documents: ['one', 'two'] })).status, 200);
+  const budget = store.createKey('cost', { usd: 1 });
+  assert.equal((await post('/v1/audio/speech', { model: 'sound' }, budget.key)).status, 429);
+  assert.equal(sent.length, 4);
+  assert.equal(store.stats({ from: 0, to: Date.now() + 1 }).totals.unpriced, 4);
+});
+
+test('Responses probes recover streamed tool and text deltas even when the completion event has no output copy', async t => {
+  const { app, requests } = await gateway(t, ({body}, res) => {
+    const events = [{ type: 'response.created', response: { model: body.model } }];
+    const [_, symbol, offset] = body.input[0].content.match(/ACTIVE_SYMBOL=(\w+) OFFSET=(\d+)/);
+    if (body.tool_choice !== 'none') {
+      events.push({ type: 'response.output_item.added', item: { type: 'function_call', name: 'read_symbol', call_id: 'p', arguments: '' } },
+        { type: 'response.function_call_arguments.delta', delta: JSON.stringify({ symbol }) });
+    } else {
+      const n = Number(body.input.at(-1).output.match(/\+ (\d+)$/)[1]);
+      events.push({ type: 'response.output_text.delta', delta: String(offset % 7 * 3 + n) });
+    }
+    bridgeStream(res, [...events, { type: 'response.completed', response: { status: 'completed' } }]);
+  });
+  const result = await app.router.coding.run(app.router.targets.get('a/model'), 'responses');
+  assert.equal(result.status, 'passed');
+  assert.equal(requests.length, 2);
+});
+
+
+test('verified Chat can serve Responses history, images, parallel tools and usage without creating a stored conversation', async t => {
+  const { app, request, requests, store } = await gateway(t, (_, res) => res.end(JSON.stringify({
+    model: 'model', choices: [{ finish_reason: 'tool_calls', message: { content: 'ok', tool_calls: ['x', 'y'].map(id =>
+      ({ id, type: 'function', function: { name: 'read', arguments: JSON.stringify({ id }) } })) } }],
+    usage: { prompt_tokens: 91, completion_tokens: 12, total_tokens: 103, prompt_tokens_details: { cached_tokens: 65 } },
+  })), { require_coding: true });
+  const a = app.router.targets.get('a/model');
+  app.router.coding.save(a, 'chat', { status: 'passed' });
+  assert.equal(app.router.snapshot('responses')[0].targets[0].via_chat, true);
+  assert.deepEqual(app.router.clientModels('responses'), ['agent']);
+  const input = [{ role: 'user', content: [{ type: 'input_image', image_url: 'https://example.org/a.png' },
+    { type: 'input_text', text: 'a'.repeat(50000) }] },
+    { type: 'function_call', call_id: 'p', name: 'read', arguments: '{}' },
+    { type: 'function_call_output', call_id: 'p', output: 'hello' }];
+  const body = { model: 'AGENT', input, instructions: 'Be brief.', tools: [{ type: 'function', name: 'read' }],
+    tool_choice: { type: 'function', name: 'read' }, max_output_tokens: 45 };
+  const res = await request('/v1/responses', body);
+  assert.equal(res.headers.get('x-llmux-upstream-api'), 'chat/completions');
+  const data = await res.json();
+  assert.equal(data.output.length, 3);
+  assert.equal(data.output[2].call_id, 'y');
+  assert.equal(data.usage.input_tokens_details.cached_tokens, 65);
+  assert.equal(data.store, false);
+  assert.equal(store.responseTarget('admin', 'agent', data.id), undefined);
+  const sent = requests[0].body;
+  assert.equal(requests[0].url, '/a/chat/completions');
+  assert.equal(sent.messages[0].content, body.instructions);
+  assert.equal(sent.messages[1].content[0].image_url.url, input[0].content[0].image_url);
+  assert.equal(sent.messages[1].content[1].text.length, 50000);
+  assert.equal(sent.messages[2].tool_calls[0].id, sent.messages[3].tool_call_id);
+  assert.equal(sent.tool_choice.function.name, 'read');
+  assert.equal(sent.max_tokens, 45);
+  const sse = await request('/v1/responses', { ...body, stream: true });
+  const events = (await sse.text()).split('\n').filter(l => l.startsWith('data: ')).map(l => JSON.parse(l.slice(6)));
+  assert.equal(events[0].type, 'response.created');
+  assert.deepEqual(events.filter(e => e.type === 'response.output_item.done').map(e => e.output_index), [0, 1, 2]);
+  assert.equal(events.at(-1).type, 'response.completed');
+  assert.ok(events.every((e, i) => e.sequence_number === i));
+  assert.equal(store.stats({ from: 0, to: Date.now() + 1 }).totals.cached_tokens, 130);
+  for (const extra of [{ store: true }, { tools: [{ type: 'web_search' }] }, { input: [input[2]] }, { conversation: 'session' }]) {
+    const bad = await request('/v1/responses', { ...body, ...extra });
+    assert.equal(bad.status, 400);
+    assert.equal((await bad.json()).error.code, 'unsupported_responses_request');
+  }
+  assert.equal(requests.length, 2);
+});
+
+test('protocol settings, type and priority persist and isolate cross-family failures', async t => {
+  const { app, request } = await gateway(t, (_, res) => res.end('{}'));
+  const conf = extra => request('/admin/channel', { action: 'configure', key: 'b/model', ...extra });
+  assert.equal((await conf({ priority: 101 })).status, 400);
+  assert.equal((await conf({ group: 'other' })).status, 400);
+  assert.equal((await conf({ priority: 80, protocol: 'chat' })).status, 200);
+  assert.equal((await request('/admin/reload', {})).status, 200);
+  const router = app.router;
+  assert.equal(router.candidates('agent', 'chat')[0].provider, 'b');
+  assert.equal(router.candidates('agent', 'responses').length, 1);
+  assert.equal((await request('/admin/channel', { action: 'availability', key: 'b/model', kind: 'responses' })).status, 400);
+  router.failure('a/model', 'busy', 'chat_stream');
+  assert.equal(router.snapshot('chat')[0].targets[0].ready, false);
+  assert.equal(router.snapshot('responses')[0].targets[0].ready, true);
+  assert.equal((await conf({ type: 'images' })).status, 200);
+  assert.equal(router.candidates('agent', 'chat').length, 1);
+  assert.equal(router.candidates('agent', 'images').length, 1);
+});
+
+test('catalog accepts multiple formats, keeps original IDs and syncs one chosen provider', async t => {
+  const { app, request, requests } = await gateway(t, ({ url, body }, res) => {
+    if (url === '/a/models') return res.end(JSON.stringify({ models: [{ name: 'Acme-1' }, 'acme-2', 'acme-2', 'bad\nid'] }));
+    if (url === '/b/models') return res.end(JSON.stringify(['acme-1', 'namespace/acme-1']));
+    res.end(JSON.stringify({ model: body.model, choices: [{ message: { content: 'ok' } }] }));
+  }, { models: {}, auto_discover: false });
+  await request('/admin/discover', { provider: 'b' });
+  assert.deepEqual(requests.map(r => r.url), ['/b/models']);
+  await request('/admin/discover', { provider: 'a' });
+  assert.equal(app.router.groups.size, 3);
+  const id = app.router.resolve('ACME-1');
+  assert.equal(app.router.groups.get(id).length, 2);
+  assert.equal((await request('/admin/channel', { key: 'b/namespace/acme-1', action: 'configure', group: id, priority: 9 })).status, 200);
+  await request('/admin/reload', {});
+  assert.equal(app.router.groups.get(id).length, 3);
+  assert.equal((await request('/v1/chat/completions', { ...hello, model: id })).status, 200);
+  assert.equal(requests.at(-1).body.model, 'namespace/acme-1');
+  assert.equal((await request('/admin/discover', { provider: 'missing' })).status, 400);
+});
+
+test('empty SSE or prelude-only error falls back, counts one logical request and records safe trace', async t => {
+  let mode = 'empty';
+  const { request, store, requests, app } = await gateway(t, ({ url }, res) => {
+    if (url.startsWith('/b/')) return bridgeStream(res, [{ choices: [{ delta: { content: 'ok' } }] }]);
+    bridgeStream(res, mode === 'empty' ? [{ choices: [] }, { choices: [{ delta: { role: 'assistant' } }] }] :
+      [{ type: 'response.output_item.added', item: { type: 'message' } }, { type: 'error', error: { code: 'server_error', message: 'secret-body' } }]);
+  }, { models: { agent: { strategy: 'ordered', targets: ['a/model', 'b/model'] } } });
+  const k = store.createKey('editor');
+  for (mode of ['empty', 'error']) {
+    app.router.recovered(app.router.targets.get('a/model'), 'chat');
+    const res = await request('/v1/chat/completions', { ...hello, stream: true }, k.key);
+    assert.equal(res.headers.get('x-llmux-provider'), 'b');
+    assert.match(await res.text(), /"ok"/);
+    const id = res.headers.get('x-request-id');
+    const logs = await (await request('/admin/stats?logs=1&result=multiple&q=' + id)).json();
+    assert.equal(logs.recent.count, 1);
+    const row = logs.recent.rows[0];
+    assert.deepEqual(row.trace.map(a => a.provider), ['a', 'b']);
+    assert.ok(row.trace[0].reason);
+    assert.equal(row.key_name, 'editor');
+    assert.doesNotMatch(JSON.stringify(logs), /secret-body|authorization|messages/);
+  }
+  assert.equal(requests.length, 4);
+  assert.equal(store.today(k.id).requests, 2);
+  assert.equal((await request('/admin/stats?logs=1&result=xyz')).status, 400);
+});
+
+test('concurrency and sliding RPM are per key, count pending work once and release on completion', async t => {
+  let release, started;
+  const waiting = new Promise(resolve => { started = resolve; });
+  const { request, store } = await gateway(t, (_, res) => {
+    release = () => res.end('{"model":"model","usage":{"total_tokens":1}}');
+    started();
+  });
+  const key = store.createKey('agent', { rpm: 1, concurrent: 1 });
+  const first = request('/v1/chat/completions', hello, key.key);
+  await waiting;
+  assert.equal(store.listKeys()[0].active, 1);
+  assert.equal((await (await request('/v1/chat/completions', hello, key.key)).json()).error.code, 'concurrency_limit');
+  release();
+  assert.equal((await first).status, 200);
+  assert.equal(store.listKeys()[0].active, 0);
+  assert.equal((await (await request('/v1/chat/completions', hello, key.key)).json()).error.code, 'rate_limit_exceeded');
+  assert.equal(store.today(key.id).requests, 1);
+  const future = store.reserve(key.id, Date.now() + 61000);
+  assert.ok(future.release);
+  future.release();
+  future.release();
+  assert.equal(store.listKeys()[0].active, 0);
+  const rejected = await (await request('/admin/stats?logs=1&result=local&q=agent')).json();
+  assert.equal(rejected.recent.count, 2);
+});
+
+test('upstream context and tool errors can fall back without pausing verified endpoints or leaking content', async t => {
+  let mode = 'context length exceeded';
+  const { app, request, requests } = await gateway(t, ({ url }, res) => {
+    if (url.startsWith('/b/')) return res.end('{"model":"model","choices":[{"message":{"content":"yes"}}]}');
+    res.writeHead(400);
+    res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: mode + ' private-content' } }));
+  }, { require_coding: true, monitor_verified: true, models: { agent: { strategy: 'ordered', targets: ['a/model', 'b/model'] } } });
+  for (const target of app.router.targets.values()) app.router.coding.save(target, 'chat', { status: 'passed' });
+  assert.equal((await request('/v1/chat/completions', hello)).headers.get('x-llmux-provider'), 'b');
+  mode = 'missing tool_call_id';
+  const invalid = await request('/v1/chat/completions', hello);
+  assert.equal(invalid.status, 400);
+  const err = await invalid.json();
+  assert.equal(err.error.code, 'invalid_tool_history');
+  assert.doesNotMatch(err.error.message, /private-content/);
+  assert.equal(requests.length, 3);
+  assert.equal(app.router.candidates('agent', 'chat').length, 2);
+});
+
+
 const toolProfile = { action: 'save', name: 'tools/dev', base: 'agent', prompt: 'Check the project first.', force: true };
 const fileTool = { name: 'read_file', parameters: { type: 'object', required: ['path'],
   properties: { path: { type: 'string' } }, additionalProperties: false } };
@@ -977,7 +1260,10 @@ test('strict model list, local errors, key limits and route health agree before 
   assert.equal(store.today(key.id).requests, 1);
   assert.equal((await send()).status, 429);
   assert.equal(requests.length, 1);
-  assert.equal(store.stats({ from: 0, to: Date.now() + 1 }).totals.errors, 3);
+  const totals = store.stats({ from: 0, to: Date.now() + 1 }).totals;
+  assert.equal(totals.errors, 4);
+  assert.equal(totals.local, 4);
+  assert.equal(store.today(key.id).requests, 1);
   router.blockMismatch(target);
   assert.deepEqual(await list(), []);
 });

@@ -62,6 +62,8 @@ export class Store {
     const columns = this.db.prepare('PRAGMA table_info(requests)').all();
     if (!columns.some(c => c.name === 'cost_usd')) this.db.exec('ALTER TABLE requests ADD COLUMN cost_usd REAL');
     if (!columns.some(c => c.name === 'cached_tokens')) this.db.exec('ALTER TABLE requests ADD COLUMN cached_tokens INTEGER');
+    if (!columns.some(c => c.name === 'trace')) this.db.exec('ALTER TABLE requests ADD COLUMN trace TEXT');
+    if (!columns.some(c => c.name === 'request_id')) this.db.exec('ALTER TABLE requests ADD COLUMN request_id TEXT');
     if (!columns.some(c => c.name === 'wait_ms')) {
       this.db.exec('ALTER TABLE requests ADD COLUMN wait_ms INTEGER');
       this.setMeta('legacy_latency_last_id', String(this.db.prepare('SELECT MAX(id) AS id FROM requests').get().id ?? 0));
@@ -70,13 +72,14 @@ export class Store {
       this.db.exec("ALTER TABLE keys ADD COLUMN limits TEXT NOT NULL DEFAULT '{}'");
     }
     this.inflight = new Map();
+    this.active = new Map();
     this.findKey = this.db.prepare('SELECT id, name, last_used_at FROM keys WHERE hash = ? AND disabled = 0');
     this.touchKey = this.db.prepare('UPDATE keys SET last_used_at = ? WHERE id = ?');
     this.insertRequest = this.db.prepare(
       `INSERT INTO requests
         (ts, key_id, key_name, model, provider, upstream_model, endpoint, status, ok, stream,
-         prompt_tokens, completion_tokens, total_tokens, latency_ms, error, attempts, cost_usd, cached_tokens, wait_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         prompt_tokens, completion_tokens, total_tokens, latency_ms, error, attempts, cost_usd, cached_tokens, wait_ms, trace, request_id)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
   }
 
@@ -101,7 +104,8 @@ export class Store {
     return this.db
       .prepare('SELECT id, name, prefix, created_at, last_used_at, disabled, limits FROM keys ORDER BY created_at DESC')
       .all()
-      .map((r) => ({ ...r, disabled: Boolean(r.disabled), limits: JSON.parse(r.limits), today: this.today(r.id) }));
+      .map((r) => ({ ...r, disabled: Boolean(r.disabled), limits: JSON.parse(r.limits),
+        active: this.active.get(r.id)?.size ?? 0, today: this.today(r.id) }));
   }
 
   getKey(id) {
@@ -152,6 +156,16 @@ export class Store {
     const midnight = new Date(ts).setHours(0, 0, 0, 0);
     const slot = id + ':' + midnight;
     const current = this.inflight.get(slot) ?? 0;
+    const active = this.active.get(id) ?? new Map();
+    if (limits.concurrent && active.size >= limits.concurrent) {
+      return { error: '该密钥的并发请求已达上限，请等待当前请求完成', code: 'concurrency_limit' };
+    }
+    if (limits.rpm) {
+      const recent = this.db.prepare('SELECT COUNT(*) AS n FROM requests WHERE key_id=? AND ts>? AND attempts IS NOT 0')
+        .get(id, ts - 60000).n;
+      const pending = [...active.values()].filter(start => start > ts - 60000).length;
+      if (recent + pending >= limits.rpm) return { error: '该密钥已达到每分钟请求上限', code: 'rate_limit_exceeded' };
+    }
     if (limits.requests || limits.tokens || limits.usd) {
       const used = this.today(id, midnight);
       if (limits.requests && used.requests + current >= limits.requests) return { error: '密钥已达到今日请求次数上限' };
@@ -161,7 +175,12 @@ export class Store {
       if (limits.usd && used.unpriced) return { error: '今日有请求未计价，无法核算费用预算' };
     }
     this.inflight.set(slot, current + 1);
+    const token = Symbol();
+    active.set(token, ts);
+    this.active.set(id, active);
     return { limits, release: () => {
+      if (!active.delete(token)) return;
+      if (!active.size) this.active.delete(id);
       const n = this.inflight.get(slot) - 1;
       if (n) this.inflight.set(slot, n);
       else this.inflight.delete(slot);
@@ -186,6 +205,7 @@ export class Store {
       r.latency_ms ?? 0,
       r.error ?? null,
       r.attempts ?? null, r.cost_usd ?? null, r.cached_tokens ?? 0, r.wait_ms ?? null,
+      r.trace?.length ? JSON.stringify(r.trace) : null, r.request_id ?? null,
     );
   }
 
@@ -197,11 +217,14 @@ export class Store {
       GROUP BY provider, upstream_model`).all(Date.now() - 7 * 86400000, last);
   }
 
-  stats({ from, to, hourly = false, keyId, page = 1 }) {
+  stats({ from, to, hourly = false, keyId, page = 1, logs = false, result: resultFilter = 'all', search = '' }) {
     const metrics = `COUNT(*) AS requests, SUM(ok) AS successes,
                      SUM(prompt_tokens) AS prompt_tokens, SUM(completion_tokens) AS completion_tokens,
                      SUM(total_tokens) AS total_tokens, COALESCE(SUM(cost_usd), 0) AS cost_usd,
-                     COUNT(*) FILTER (WHERE ok=1 AND cost_usd IS NULL) AS unpriced`;
+                     COUNT(*) FILTER (WHERE ok=1 AND cost_usd IS NULL) AS unpriced,
+                     COUNT(*) FILTER (WHERE attempts=0) AS local,
+                     COUNT(*) FILTER (WHERE attempts>1 AND ok=1) AS multi_attempt,
+                     COALESCE(SUM(cached_tokens),0) AS cached_tokens`;
     const range = 'FROM requests WHERE ts >= ? AND ts < ?' + (keyId ? ' AND key_id = ?' : '');
     const params = keyId ? [from, to, keyId] : [from, to];
     const grouped = (fields, group, order) => this.db.prepare(
@@ -209,7 +232,8 @@ export class Store {
     ).all(...params);
 
     // Use sums, not rounded model averages, to avoid another scan over the request log.
-    const totals = { requests: 0, successes: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0, cost_usd: 0, unpriced: 0 };
+    const totals = { requests: 0, successes: 0, prompt_tokens: 0, completion_tokens: 0, total_tokens: 0,
+      cost_usd: 0, unpriced: 0, local: 0, multi_attempt: 0, cached_tokens: 0 };
     let latency = 0;
     let wait = 0, measured = 0;
     const by_model = grouped('model, SUM(latency_ms) AS latency, SUM(wait_ms) FILTER (WHERE ok=1) AS waited, COUNT(wait_ms) FILTER (WHERE ok=1) AS measured', 'model', 'requests DESC, model')
@@ -234,15 +258,28 @@ export class Store {
     `).all(...params);
     const by_day = grouped("strftime('%Y-%m-%d', ts / 1000, 'unixepoch', 'localtime') AS day", 'day', 'day');
     const result = { totals, by_model, by_key, by_day };
-    if (keyId) {
-      result.by_provider = grouped('provider, upstream_model', 'provider, upstream_model', 'requests DESC');
+    if (keyId) result.by_provider = grouped('provider, upstream_model', 'provider, upstream_model', 'requests DESC');
+    if (keyId || logs) {
       const size = 20;
+      const where = { all: '', error: ' AND ok=0', success: ' AND ok=1', local: ' AND attempts=0',
+        multiple: ' AND attempts>1', upstream: ' AND ok=0 AND attempts>0 AND status<>499' }[resultFilter];
+      let clause = range + where;
+      const values = [...params];
+      if (search) {
+        const fields = ['model','upstream_model','provider','key_name','request_id','error','endpoint','status','trace'];
+        clause += ' AND (' + fields.map(field => 'instr(lower(' + field + '),lower(?))>0').join(' OR ') + ')';
+        values.push(...fields.map(() => search));
+      }
+      const count = this.db.prepare('SELECT COUNT(*) AS n ' + clause).get(...values).n;
+      const pages = Math.max(1, Math.ceil(count / size));
+      page = Math.min(page, pages);
       const rows = this.db.prepare(`
-        SELECT ts, model, provider, upstream_model, endpoint, status, ok, stream, latency_ms, wait_ms,
+        SELECT request_id, key_id, key_name, trace, ts, model, provider, upstream_model, endpoint, status, ok, stream, latency_ms, wait_ms,
                prompt_tokens, completion_tokens, total_tokens, attempts, error, cost_usd, cached_tokens
-        ${range} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?
-      `).all(...params, size, (page - 1) * size);
-      result.recent = { page, pages: Math.max(1, Math.ceil(totals.requests / size)), rows };
+        ${clause} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?
+      `).all(...values, size, (page - 1) * size);
+      for (const row of rows) row.trace = JSON.parse(row.trace ?? '[]');
+      result.recent = { page, pages, count, rows };
     }
     if (hourly) {
       result.by_hour = grouped("strftime('%H', ts / 1000, 'unixepoch', 'localtime') AS hour", 'hour', 'hour');

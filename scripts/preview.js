@@ -22,6 +22,8 @@ const config = normalizeConfig({
   models: {
     'gpt-4o-mini': ['openai/gpt-4o-mini', 'east/gpt-4o-mini', 'west/gpt-4o-mini'],
     'gpt-4o': ['openai/gpt-4o', 'east/gpt-4o'],
+    'image-v1': 'east/image-v1',
+    'voice-tts': 'west/voice-tts',
     'text-embedding-3-small': 'openai/text-embedding-3-small',
   },
 });
@@ -34,7 +36,7 @@ app.pricing.fx = { cny: 7, updated_at: Date.now() };
 for (const [i, t] of [...app.router.targets.values()].entries()) {
   const key = t.provider + '/' + t.model;
   const sample = () => {
-    if (i === 5) return app.router.success(key, 'embeddings', 245);
+    if (t.category !== 'language') return app.router.success(key, t.category, 245);
     app.router.success(key, 'chat', [368, 216, 137, 512, 619][i]);
     app.router.success(key, 'chat_stream', 85 + i * 37, 1120 + i * 25);
     app.router.success(key, 'responses', 401 + i * 29);
@@ -47,6 +49,7 @@ for (const [i, t] of [...app.router.targets.values()].entries()) {
     reason: i === 2 ? '基础题 1/3' : '基础题 3/3',
   });
   if (i < 4) for (const family of ['chat', 'responses']) {
+    if (i === 3 && family === 'responses') continue;
     app.router.coding.save(t, family, {
       status: i === 2 ? 'blocked' : 'passed', checked_at: Date.now(), attempted_at: Date.now(),
       reason: i === 2 ? '工具参数错误' : '工具、多轮上下文、代码推理通过',
@@ -93,7 +96,7 @@ app.router.check = async t => app.router.setQuality(t, {
 });
 const keys = ['生产环境', '客服助手', '开发测试'].map(name => store.createKey(name));
 store.updateKey(keys[2].id, { disabled: true });
-store.updateKey(keys[0].id, { limits: { requests: 500, tokens: 500000, usd: 5 } });
+store.updateKey(keys[0].id, { limits: { concurrent: 4, rpm: 30, requests: 500, tokens: 500000, usd: 5 } });
 const now = new Date();
 for (let d = 0; d < 30; d++) {
   const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() - d);
@@ -108,8 +111,14 @@ for (let d = 0; d < 30; d++) {
     const ok = i % 82 !== 0;
     const ts = date.getTime() + Math.floor(i / count * interval);
     key.lastUsed = Math.max(key.lastUsed ?? 0, ts);
+    const provider = model === 'gpt-4o-mini' && i % 9 ? 'east' : 'openai';
+    const api = embed ? 'embeddings' : 'chat/completions';
+    const trace = [{ provider, api, model, status: ok ? 200 : 503, ms: 210 + i * 31 % 620 }];
+    if (model === 'gpt-4o-mini' && i % 9 === 0) trace.unshift({ provider: 'east', model, api,
+      status: 429, reason: '上游限流或额度不足', ms: 72 });
     store.record({
-      ts, key_id: key.id, key_name: key.name, model,
+      request_id: crypto.randomUUID(), trace, cached_tokens: embed ? 0 : 128,
+      error: ok ? null : '上游服务不可用', ts, key_id: key.id, key_name: key.name, model,
       cost_usd: ok ? (input + 3 * output) / 1e6 : null, ok, latency_ms: 210 + i * 31 % 620, prompt_tokens: input,
       wait_ms: !ok ? null : !embed && i % 3 === 0 ? 110 + i % 90 : 210 + i * 31 % 620,
       status: ok ? 200 : 503, provider: model === 'gpt-4o-mini' && i % 9 ? 'east' : 'openai',
