@@ -62,6 +62,7 @@ export class Store {
     const columns = this.db.prepare('PRAGMA table_info(requests)').all();
     if (!columns.some(c => c.name === 'cost_usd')) this.db.exec('ALTER TABLE requests ADD COLUMN cost_usd REAL');
     if (!columns.some(c => c.name === 'cached_tokens')) this.db.exec('ALTER TABLE requests ADD COLUMN cached_tokens INTEGER');
+    if (!columns.some(c => c.name === 'usage_incomplete')) this.db.exec('ALTER TABLE requests ADD COLUMN usage_incomplete INTEGER NOT NULL DEFAULT 0');
     if (!columns.some(c => c.name === 'trace')) this.db.exec('ALTER TABLE requests ADD COLUMN trace TEXT');
     if (!columns.some(c => c.name === 'request_id')) this.db.exec('ALTER TABLE requests ADD COLUMN request_id TEXT');
     if (!columns.some(c => c.name === 'wait_ms')) {
@@ -78,8 +79,8 @@ export class Store {
     this.insertRequest = this.db.prepare(
       `INSERT INTO requests
         (ts, key_id, key_name, model, provider, upstream_model, endpoint, status, ok, stream,
-         prompt_tokens, completion_tokens, total_tokens, latency_ms, error, attempts, cost_usd, cached_tokens, wait_ms, trace, request_id)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         prompt_tokens, completion_tokens, total_tokens, latency_ms, error, attempts, cost_usd, cached_tokens, wait_ms, trace, request_id, usage_incomplete)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
   }
 
@@ -143,8 +144,8 @@ export class Store {
     // Keep local rejections in the audit log, but never spend a daily slot
     // when no provider was contacted. Legacy records have NULL attempts.
     return this.db.prepare(`SELECT COUNT(*) FILTER (WHERE attempts IS NOT 0) AS requests, COALESCE(SUM(total_tokens),0) AS tokens,
-      COALESCE(SUM(cost_usd),0) AS usd, COUNT(*) FILTER (WHERE ok=1 AND attempts IS NOT 0 AND cost_usd IS NULL) AS unpriced,
-      COUNT(*) FILTER (WHERE ok=1 AND attempts IS NOT 0 AND total_tokens=0) AS missing
+      COALESCE(SUM(cost_usd),0) AS usd, COUNT(*) FILTER (WHERE (ok=1 OR usage_incomplete OR total_tokens>0) AND attempts IS NOT 0 AND cost_usd IS NULL) AS unpriced,
+      COUNT(*) FILTER (WHERE usage_incomplete OR (ok=1 AND attempts IS NOT 0 AND total_tokens=0 AND cost_usd IS NULL)) AS missing
       FROM requests WHERE key_id=? AND ts>=?`).get(id, midnight);
   }
 
@@ -205,7 +206,7 @@ export class Store {
       r.latency_ms ?? 0,
       r.error ?? null,
       r.attempts ?? null, r.cost_usd ?? null, r.cached_tokens ?? 0, r.wait_ms ?? null,
-      r.trace?.length ? JSON.stringify(r.trace) : null, r.request_id ?? null,
+      r.trace?.length ? JSON.stringify(r.trace) : null, r.request_id ?? null, r.usage_incomplete ? 1 : 0,
     );
   }
 
@@ -274,7 +275,7 @@ export class Store {
       const pages = Math.max(1, Math.ceil(count / size));
       page = Math.min(page, pages);
       const rows = this.db.prepare(`
-        SELECT request_id, key_id, key_name, trace, ts, model, provider, upstream_model, endpoint, status, ok, stream, latency_ms, wait_ms,
+        SELECT request_id, key_id, key_name, trace, usage_incomplete, ts, model, provider, upstream_model, endpoint, status, ok, stream, latency_ms, wait_ms,
                prompt_tokens, completion_tokens, total_tokens, attempts, error, cost_usd, cached_tokens
         ${clause} ORDER BY ts DESC, id DESC LIMIT ? OFFSET ?
       `).all(...values, size, (page - 1) * size);

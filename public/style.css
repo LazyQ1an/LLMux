@@ -613,7 +613,11 @@ dialog .actions { margin-top: 24px; }
 }
 
 /* Per-gateway context controls */
-#compact-modal { width: min(460px, 94vw); }
+#compact-modal { width: min(480px, 94vw); }
+#compact-form { display: flex; flex-direction: column; max-height: calc(100dvh - 92px); }
+#compact-form .form-grid { overflow: auto; overscroll-behavior: contain; margin: 10px -8px; padding: 8px; }
+#compact-form .actions { margin-top: 0; padding-top: 12px; border-top: 1px solid var(--line); }
+#compact-form .error { margin: 0 0 10px; }
 #compact-provider { margin: 4px 0 0; overflow-wrap: anywhere; }
 #compact-limits { display: grid; gap: 7px; }
 .compact-pair { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }

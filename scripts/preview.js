@@ -28,8 +28,8 @@ const config = normalizeConfig({
   },
 });
 const app = createApp({ config, store });
-app.router.configureCompact('east', { scope: 'gpt', turns: 100, tokens: 0, keep: 12 });
-app.router.configureCompact('west', { scope: 'all', turns: 0, tokens: 300000, keep: 12 });
+app.router.configureCompact('east', { scope: 'gpt', mode: 'hybrid', turns: 100, tokens: 0, keep: 12 });
+app.router.configureCompact('west', { scope: 'all', mode: 'hybrid', turns: 0, tokens: 300000, keep: 12 });
 app.pricing.models = { updated_at: Date.now(), rates: {
   'gpt-4o': { input: 2.5, output: 10, source: '演示' },
   'gpt-4o-mini': { input: 0.15, output: 0.6, source: '演示' },
@@ -117,18 +117,21 @@ for (let d = 0; d < 30; d++) {
     const api = embed ? 'embeddings' : 'chat/completions';
     const trace = [{ provider, api, model, status: ok ? 200 : 503, ms: 210 + i * 31 % 620 }];
     if (!embed && ok && i % 4 === 1 && provider === 'east') {
-      trace[0].compact = { reason: 'turns', turns: 104, retained: 13, before: 32400, after: 6400, saved: 26000 };
+      trace[0].compact = { method: 'ai', reason: 'turns', turns: 104, retained: 13, before: 32400, after: input - 80, saved: 32480 - input };
+      trace.unshift({ provider, api, model, status: 200, ms: 73, summary: true, cost_usd: 0.00012,
+        usage: { prompt_tokens: 80, completion_tokens: 20, total_tokens: 100 } });
     }
     if (model === 'gpt-4o-mini' && i % 9 === 0) trace.unshift({ provider: 'east', model, api,
       status: 429, reason: '上游限流或额度不足', ms: 72 });
+    const total = trace.reduce((ms, step) => ms + step.ms, 0);
     store.record({
       request_id: crypto.randomUUID(), trace, cached_tokens: embed ? 0 : 128,
       error: ok ? null : '上游服务不可用', ts, key_id: key.id, key_name: key.name, model,
-      cost_usd: ok ? (input + 3 * output) / 1e6 : null, ok, latency_ms: 210 + i * 31 % 620, prompt_tokens: input,
-      wait_ms: !ok ? null : !embed && i % 3 === 0 ? 110 + i % 90 : 210 + i * 31 % 620,
+      cost_usd: ok ? (input + 3 * output) / 1e6 : null, ok, latency_ms: total, prompt_tokens: input,
+      wait_ms: !ok ? null : !embed && i % 3 === 0 ? total - trace.at(-1).ms + 110 + i % 90 : total,
       status: ok ? 200 : 503, provider: model === 'gpt-4o-mini' && i % 9 ? 'east' : 'openai',
       upstream_model: model, endpoint: embed ? '/v1/embeddings' : '/v1/chat/completions',
-      stream: !embed && i % 3 === 0, attempts: model === 'gpt-4o-mini' && i % 9 === 0 ? 2 : 1,
+      stream: !embed && i % 3 === 0, attempts: trace.length,
       completion_tokens: output, total_tokens: input + output,
     });
   }

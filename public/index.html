@@ -237,6 +237,12 @@
           </select>
         </label>
         <div id="compact-limits">
+          <label>压缩方式
+            <select id="compact-mode">
+              <option value="local">本地摘录</option>
+              <option value="hybrid">混合压缩 · AI 摘要（可能计费）</option>
+            </select>
+          </label>
           <div class="compact-pair">
             <label>触发轮数<input id="compact-turns" type="number" min="0" max="10000" inputmode="numeric"></label>
             <label>估算 Token 阈值<input id="compact-tokens" type="number" min="0" max="10000000" inputmode="numeric"></label>
@@ -246,8 +252,8 @@
           <small>优先保留最新任务、指令与配对的工具记录。内容过长时会减少保留轮数。</small>
         </div>
         <div class="compact-note">
-          <b>本地摘录 · 无额外模型费用</b>
-          <small>旧对话只保留部分原文，可能遗漏细节。需客户端发送完整历史。手动压缩接口独立可用。</small>
+          <b id="compact-note-title"></b>
+          <small id="compact-note-copy"></small>
         </div>
       </div>
       <p id="compact-error" class="error" role="alert"></p>

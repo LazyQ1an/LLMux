@@ -112,7 +112,7 @@ async function upstreamJSON(provider, path, body, timeout) {
   return readUpstreamJSON(res, body ? 1024 * 1024 : 8 * 1024 * 1024);
 }
 
-export async function readUpstreamJSON(res, limit = 8 * 1024 * 1024) {
+export async function readUpstreamJSON(res, limit = 8 * 1024 * 1024, onUsage) {
   const chunks = [];
   let size = 0;
   for await (const chunk of res.body) {
@@ -128,7 +128,9 @@ export async function readUpstreamJSON(res, limit = 8 * 1024 * 1024) {
       if (!line.startsWith('data:')) continue;
       const data = line.slice(5).trim();
       if (!data || data === '[DONE]') continue;
-      const event = checked(JSON.parse(data));
+      const event = JSON.parse(data);
+      if (event?.response?.usage) onUsage?.(event.response.usage);
+      checked(event);
       if (event.type === 'response.created') initial = event.response;
       const i = event.output_index ?? 0;
       const item = items.get(i);
@@ -157,7 +159,9 @@ export async function readUpstreamJSON(res, limit = 8 * 1024 * 1024) {
     }
     throw new Error('Incomplete response');
   }
-  return checked(JSON.parse(text));
+  const data = JSON.parse(text);
+  if (data?.usage) onUsage?.(data.usage);
+  return checked(data);
 }
 
 export async function listModels(provider) {

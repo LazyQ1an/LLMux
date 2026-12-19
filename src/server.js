@@ -14,10 +14,10 @@ import { Pricing, estimate } from './pricing.js';
 import { upstreamProblem } from './channels.js';
 import { mediaPaths, media, supports } from './models.js';
 import { localTools } from './tool-groups.js';
-
 import { checkpoints, compactStream } from './compaction.js';
+import { createSummarizer, manualRoute, summaryBilling } from './summary.js';
 
-export const VERSION = '0.5.1';
+export const VERSION = '0.5.2';
 const apiHelp = '请使用 OpenAI 兼容接口，Base URL 以 /v1 结尾。GET /v1/models，POST /v1/responses、/v1/responses/compact、/v1/chat/completions、/v1/embeddings、/v1/images/generations、/v1/audio/speech、/v1/audio/transcriptions 或 /v1/rerank。';
 const endpointPaths = /^\/(?:v1\/){0,2}(models|responses(?:\/compact)?|chat\/completions|embeddings|images\/generations|audio\/(?:speech|transcriptions)|rerank)\/?$/;
 const MAX_BODY = 16 * 1024 * 1024;
@@ -134,6 +134,7 @@ export function createApp({ config, configPath, store }) {
   let ready = cfg.auto_discover ? router.sync(false, { automatic: true }) : Promise.resolve();
   const startedAt = Date.now();
   const pricing = new Pricing(store);
+  const summarize = createSummarizer(pricing);
   const refreshPrices = () => pricing.refresh(cfg).catch(() => console.error('Price refresh failed'));
   refreshPrices();
 
@@ -201,6 +202,10 @@ export function createApp({ config, configPath, store }) {
     const ts = Date.now();
     const quota = store.reserve(keyInfo.id, ts);
     if (quota.error) return localError(429, quota.error, quota.code ?? 'daily_limit');
+    const clientAc = new AbortController();
+    res.on('close', () => {
+      if (!res.writableEnded) clientAc.abort();
+    });
     try {
       let processed;
       if (endpoint === '/responses' || endpoint === '/responses/compact') {
@@ -214,29 +219,45 @@ export function createApp({ config, configPath, store }) {
           if (!active.groups.get(model).some(t => t.category === 'language')) {
             return localError(400, '仅对话模型支持上下文压缩。', 'invalid_compaction');
           }
+          const trace = [];
+          const route = manualRoute(active, model, stream, quota.limits?.usd ? id => pricing.rate(id) : null);
+          if (route) {
+            await summarize({ ...route, candidate: processed.candidate, router: active,
+              keyId: keyInfo.id, model, trace, signal: clientAc.signal });
+            if (['ai', 'cache'].includes(processed.info.method)) processed.reseal();
+          }
+          const summary = trace[0];
+          const attempts = summary ? 1 : 0;
+          const billing = summaryBilling(summary, null, 0, false);
+          if (summary?.usage) {
+            const u = summary.usage;
+            Object.assign(processed.reply.usage, { input_tokens: u.prompt_tokens, output_tokens: u.completion_tokens,
+              total_tokens: u.total_tokens, input_tokens_details: { cached_tokens: u.cached_tokens ?? 0 } });
+          }
           const ms = Math.round(performance.now() - received);
-          store.record({ request_id: requestId, key_id: keyInfo.id, key_name: keyInfo.name, model,
-            endpoint: url.pathname, status: 200, ok: true, stream, attempts: 0, cost_usd: 0, latency_ms: ms,
-            trace: [{ model, api: endpoint.slice(1), status: 200, ms, compact: processed.info }] });
-          const headers = { 'x-llmux-attempts': '0', 'x-llmux-compaction': 'local', 'cache-control': 'no-store' };
+          const aborted = clientAc.signal.aborted;
+          const status = aborted ? 499 : 200;
+          trace.push({ model, api: endpoint.slice(1), status, ms, compact: processed.info });
+          store.record({ request_id: requestId, key_id: keyInfo.id, key_name: keyInfo.name, model, trace,
+            provider: summary?.provider, upstream_model: summary?.model, endpoint: url.pathname, status, ok: !aborted,
+            error: aborted ? 'client disconnected' : null, stream, attempts, ...billing, latency_ms: ms });
+          if (aborted) return;
+          const headers = { 'x-llmux-attempts': String(attempts), 'x-llmux-compaction': processed.info.method ?? 'local',
+            'cache-control': 'no-store' };
           return stream ? sendRaw(res, 200, 'text/event-stream; charset=utf-8', compactStream(processed.reply), headers)
             : sendJson(res, 200, processed.reply, headers);
         }
         if (processed.restored) res.setHeader('x-llmux-checkpoint', 'restored');
       }
-      return await relay({ res, url, keyInfo, body: processed?.body ?? body, form: parsed.form, model, endpoint, stream, active, ts, quota, received });
+      return await relay({ res, url, keyInfo, clientAc, body: processed?.body ?? body, form: parsed.form, model, endpoint, stream, active, ts, quota, received });
     } finally { quota.release?.(); }
   }
 
-  async function relay({ res, url, keyInfo, body, form, model, endpoint, stream, active, ts, quota, received }) {
-    const clientAc = new AbortController();
-    res.on('close', () => {
-      if (!res.writableEnded) clientAc.abort();
-    });
+  async function relay({ res, url, keyInfo, clientAc, body, form, model, endpoint, stream, active, ts, quota, received }) {
 
     const trace = [];
     const result = await forwardRequest({
-      trace, form,
+      trace, form, summarize, keyId: keyInfo.id,
       received,
       router: active,
       priced: quota.limits?.usd ? id => (!mediaPaths.has(endpoint) || endpoint === '/embeddings') && pricing.rate(id) : null,
@@ -249,6 +270,8 @@ export function createApp({ config, configPath, store }) {
       clientSignal: clientAc.signal,
     });
 
+    const summary = trace.find(a => a.summary);
+    if (summary) result.attempts++;
     const baseRecord = {
       request_id: res.getHeader('x-request-id'), trace,
       ts,
@@ -266,9 +289,10 @@ export function createApp({ config, configPath, store }) {
     const record = (status, ok, error, usage) => {
       if (trace.length && !ok && !trace.at(-1).reason) trace.at(-1).reason = error;
       store.record({
-        ...baseRecord, provider: target?.provider, upstream_model: target?.model,
-        status, ok, error, latency_ms: elapsed(), wait_ms: wait, ...usage,
-        cost_usd: mediaPaths.has(endpoint) && endpoint !== '/embeddings' ? null : estimate(pricing.rate(target?.model), usage),
+        ...baseRecord, provider: target?.provider ?? summary?.provider, upstream_model: target?.model ?? summary?.model,
+        status, ok, error, latency_ms: elapsed(), wait_ms: wait,
+        ...summaryBilling(summary, usage, mediaPaths.has(endpoint) && endpoint !== '/embeddings'
+          ? null : estimate(pricing.rate(target?.model), usage), ok || Boolean(usage?.total_tokens)),
       });
     };
     if (result.aborted || clientAc.signal.aborted) {
@@ -279,6 +303,7 @@ export function createApp({ config, configPath, store }) {
 
     const linkHeaders = { 'x-llmux-attempts': String(result.attempts) };
     if (!result.error && trace.at(-1)?.compact) linkHeaders['x-llmux-compaction'] = trace.at(-1).compact.reason;
+    if (!result.error && trace.at(-1)?.compact?.method) linkHeaders['x-llmux-summary'] = trace.at(-1).compact.method;
     if (result.bridged) linkHeaders['x-llmux-upstream-api'] = result.bridged;
     if (target) {
       const header = value => /^[\x20-\x7e]+$/.test(value) ? value : encodeURIComponent(value);

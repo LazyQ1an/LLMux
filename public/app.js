@@ -445,8 +445,10 @@ function copyId(id) {
 function compactTrace(info) {
   if (!info) return '';
   const label = { turns: '轮数触发', tokens: 'Token 触发', manual: '客户端触发' }[info.reason];
-  return el('small', 'compact-trace', '本地压缩 · ' + label + ' · ' + fmt(info.turns) + ' → ' + fmt(info.retained) +
-    ' 轮 · 估算 ' + fmt(info.before) + ' → ' + fmt(info.after) + ' Token · 节省约 ' + fmt(info.saved));
+  const mode = { ai: 'AI 摘要', cache: '复用 AI 摘要', fallback: '回退本地摘录' }[info.method] ?? '本地摘录';
+  return el('small', 'compact-trace', mode + ' · ' + label + ' · ' + fmt(info.turns) + ' → ' + fmt(info.retained) +
+    ' 轮 · 估算 ' + fmt(info.before) + ' → ' + fmt(info.after) + ' Token · 缩短约 ' + fmt(info.saved) +
+    (info.fallback ? ' · ' + info.fallback : ''));
 }
 
 function viewTrace(r) {
@@ -458,13 +460,16 @@ function viewTrace(r) {
     stack('等待 / 总时长', (r.wait_ms == null ? '—' : ms(r.wait_ms)) + ' / ' + ms(r.latency_ms)),
     stack('输入 / 输出', fmt(r.prompt_tokens) + ' / ' + fmt(r.completion_tokens)),
     stack('缓存读取 / 费用', fmt(r.cached_tokens) + ' / ' + usd(r.cost_usd))),
+    r.usage_incomplete ? el('small', 'muted', '上游未完整报告用量，合计只含已知 Token，费用无法核算。') : '',
     el('h3', '', '转发记录'), el('p', 'muted', time(r.ts) + ' · ' + (r.error || '请求完成')),
     !attempts.length ? el('p', 'muted', r.attempts === 0 ? '由 LLMux 本地拦截，未请求上游。' : '此版本未保存逐次记录。') :
       el('ol', 'trace-list', attempts.map((a, i) => el('li', '', el('div', '',
-        el('b', '', (a.provider || 'LLMux 本地') + ' / ' + a.model), badge(a.status ? 'HTTP ' + a.status : a.local_rejection ? '本地跳过' : '连接失败', a.reason ? 'warn' : 'ok')),
+        el('b', '', (a.summary ? 'AI 摘要 · ' : '') + (a.provider || 'LLMux 本地') + ' / ' + a.model), badge(a.status ? 'HTTP ' + a.status : a.local_rejection ? '本地跳过' : '连接失败', a.reason ? 'warn' : 'ok')),
         el('small', '', '/' + a.api + ' · ' + ms(a.ms) + (a.local_tool ? ' · 本地工具调用' : '') +
+          (a.summary ? a.usage?.total_tokens ? ' · ' + fmt(a.usage.prompt_tokens) + ' 输入 / ' +
+            fmt(a.usage.completion_tokens) + ' 输出 · ' + usd(a.cost_usd) : ' · 未返回用量' : '') +
           (a.reason ? ' · ' + a.reason : i < attempts.length - 1 ? ' · 继续请求' : '')), compactTrace(a.compact)))),
-    el('small', 'muted', '流式尝试计时至首个有效事件。仅记录路由信息，不保存对话、工具参数或密钥内容。'));
+    el('small', 'muted', '合计包含摘要用量，费用按每次生成分别估算。日志不保存对话或摘要正文。'));
   $('#trace-modal').showModal();
 }
 $('#trace-close').onclick = () => $('#trace-modal').close();
@@ -855,7 +860,7 @@ function compactControl(name, rule) {
   const limits = enabled && [rule.turns && fmt(rule.turns) + ' 轮', rule.tokens && fmt(rule.tokens) + ' Token'].filter(Boolean).join(' 或 ');
   const button = action(label, () => editCompact(name, rule), 'link');
   button.setAttribute('aria-label', name + ' · 上下文压缩 · ' + label);
-  return stack(button, limits);
+  return stack(button, enabled ? (rule.mode === 'hybrid' ? '混合 · ' : '本地 · ') + limits : '');
 }
 
 function editCompact(name, rule) {
@@ -868,10 +873,19 @@ function editCompact(name, rule) {
   $('#compact-provider').textContent = name;
   error.textContent = '';
   scope.value = rule.scope;
+  const mode = $('#compact-mode');
+  mode.value = rule.mode ?? 'local';
   const fields = ['turns', 'tokens', 'keep'];
   for (const key of fields) $('#compact-' + key).value = rule[key];
-  scope.onchange = () => {
-    $('#compact-limits').hidden = scope.value === 'off';
+  scope.onchange = mode.onchange = () => {
+    const off = scope.value === 'off';
+    const hybrid = !off && mode.value === 'hybrid';
+    $('#compact-limits').hidden = off;
+    $('#compact-note-title').textContent = hybrid ? '可能消耗上游额度' : '本地摘录 · 无额外模型费用';
+    $('#compact-note-copy').textContent = hybrid
+      ? '自动和主动压缩均可将旧对话摘录交给当前渠道。每次最多增加 1 次生成，相同前文可复用 15 分钟。失败或超时自动改用本地摘录。'
+      : off ? '普通请求保留原始历史，客户端仍可主动要求本地压缩。'
+        : '仅摘录早期对话的部分原文，可能遗漏细节。需要客户端发送完整历史。';
     error.textContent = '';
   };
   scope.onchange();
@@ -879,7 +893,7 @@ function editCompact(name, rule) {
   modal.oncancel = e => { if (submit.disabled) e.preventDefault(); };
   form.onsubmit = async e => {
     e.preventDefault();
-    const compact = { ...rule, scope: scope.value };
+    const compact = { ...rule, scope: scope.value, mode: scope.value === 'off' ? 'local' : mode.value };
     if (scope.value !== 'off') for (const key of fields) compact[key] = $('#compact-' + key).valueAsNumber;
     submit.disabled = cancel.disabled = true;
     try {

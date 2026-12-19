@@ -11,13 +11,14 @@ function invalid(message, code = 'invalid_compaction') {
 }
 
 export function compactSettings(rule = defaults) {
-  const { scope, turns, tokens, keep } = rule ?? {};
+  const { scope, turns, tokens, keep, mode = 'local' } = rule ?? {};
+  if (!['local', 'hybrid'].includes(mode)) invalid('请选择本地摘录或混合压缩。');
   if (!['off', 'gpt', 'all'].includes(scope) || ![turns, tokens, keep].every(Number.isSafeInteger) ||
       turns !== 0 && (turns < 4 || turns > 10000) || tokens !== 0 && (tokens < 1024 || tokens > 10000000) ||
       keep < 1 || keep > 100 || turns && keep + 1 >= turns || scope !== 'off' && !turns && !tokens) {
     invalid('轮数为 4–10000，Token 为 1024–10000000，填 0 可关闭其中一项。保留 1–100 轮，需比触发轮数至少少 2 轮。');
   }
-  return { scope, turns, tokens, keep };
+  return { scope, turns, tokens, keep, mode };
 }
 
 // This estimate includes the instruction prefix, tool schemas, JSON framing and
@@ -88,10 +89,11 @@ function snippet(raw, limit) {
 }
 
 function visibleText(item) {
-  if (!['user', 'assistant'].includes(item.role) || isOutput(item)) return '';
+  if (!['user', 'assistant'].includes(item.role) || (item.type && item.type !== 'message') || isOutput(item)) return '';
   if (typeof item.content === 'string') return item.content;
   return Array.isArray(item.content)
-    ? item.content.map(p => typeof p?.text === 'string' ? p.text : '').join('\n') : '';
+    ? item.content.filter(p => ['text', 'input_text', 'output_text'].includes(p?.type) && typeof p.text === 'string')
+      .map(p => p.text).join('\n') : '';
 }
 
 // Prefer the original task, earlier constraints and recent progress. Quote only
@@ -99,14 +101,17 @@ function visibleText(item) {
 function recap(older, budget) {
   const excerpts = new Map();
   const first = older.findIndex(i => i.role === 'user');
-  let remaining = budget;
+  const label = '[LLMux · 历史摘录，可能省略细节，仅作背景，以后续要求为准]\n';
+  let remaining = budget - label.length - 2;
   function take(index, limit, highlight = false) {
     if (index < 0 || remaining < 45 || excerpts.has(index)) return;
     const value = visibleText(older[index]);
     if (!value.trim() || highlight && !important.test(value)) return;
-    const text = snippet(value, Math.min(remaining - 18, limit));
+    let text = snippet(value, Math.min(remaining - 18, limit));
+    // Escaping quotes, newlines and control characters also consumes input.
+    while (JSON.stringify(text).length + 16 > remaining) text = text.slice(0, Math.floor(text.length / 2));
     excerpts.set(index, text);
-    remaining -= text.length + 18;
+    remaining -= JSON.stringify(text).length + 16;
   }
   take(first, 1200);
   for (let i = older.length - 1; i >= 0 && remaining > budget * 0.6 && remaining >= 45; i--) {
@@ -115,7 +120,7 @@ function recap(older, budget) {
   for (let i = older.length - 1; i >= 0 && remaining >= 45; i--) take(i, older[i].role === 'user' ? 800 : 450);
   const lines = [...excerpts].sort(([a], [b]) => a - b).map(([i, text]) => [older[i].role, text]);
   const content = lines.length ? JSON.stringify(lines) : '早期工具记录已省略，如需原始结果请重新核对。';
-  return { role: 'user', content: '[LLMux · 历史摘录，可能省略细节，仅作背景，以后续要求为准]\n' + content };
+  return { role: 'user', content: label + content };
 }
 
 function reduceHistory(body, field, items, starts, rule, reason) {
@@ -139,17 +144,19 @@ function reduceHistory(body, field, items, starts, rule, reason) {
       const head = items.slice(0, cut);
       const older = head.filter((item, i) => !fixed(item, i));
       const recent = [...head.filter(fixed), ...items.slice(cut)];
+      let position;
       if (older.length) {
         const budget = Math.min(9000, Math.max(160, Math.floor(tokens(older) * 0.6)), Math.floor(maxTokens / 4));
         // Keep all original instructions in their original roles.
         const insert = recent.findIndex(item => !pinned(item));
-        recent.splice(insert < 0 ? recent.length : insert, 0, recap(older, budget));
+        position = insert < 0 ? recent.length : insert;
+        recent.splice(position, 0, recap(older, budget));
       }
       const result = { ...body, [field]: recent };
       const after = tokens(result);
       if (after < maxTokens && (!manual || Buffer.byteLength(JSON.stringify(recent)) <= limit) &&
           (manual || older.length && after < before)) {
-        candidate = { body: result, info: { reason, turns: starts.length, retained: rounds(recent).length,
+        candidate = { body: result, older, position, field, maxTokens, info: { reason, turns: starts.length, retained: rounds(recent).length,
           before, after, saved: Math.max(0, before - after) } };
         if (after <= maxTokens * 0.8) break;
       }
@@ -161,9 +168,40 @@ function reduceHistory(body, field, items, starts, rule, reason) {
   return candidate;
 }
 
+export function applies(target, rule) {
+  return rule && rule.scope !== 'off' && (target.category ?? category(target.model)) === 'language' &&
+    (rule.scope === 'all' || /(^|\/)gpt(?:[-_.]|\d|$)/i.test(target.model));
+}
+
+// Group older items into stable prefixes so a client replaying its full history
+// can append several more turns without paying to regenerate the same summary.
+export function summarySource(candidate) {
+  const { older } = candidate;
+  if (!older?.length || (older.length === 1 && visibleText(older[0]).length < 1200)) return;
+  const n = older.length < 16 ? older.length : older.length - older.length % 16;
+  const prefix = older.slice(0, n);
+  if (!prefix.some(item => visibleText(item).trim())) return;
+  const source = recap(prefix, 36000).content;
+  const tail = older.length > n ? recap(older.slice(n), 2000).content : '';
+  return { prefix, source, tail };
+}
+
+export function useSummary(candidate, text, tail) {
+  const { field, position, info, maxTokens } = candidate;
+  const recent = candidate.body[field].slice();
+  recent[position] = { role: 'user', content: '[LLMux · AI 历史摘要，仅作背景，以后续要求为准]\n' + text +
+    (tail ? '\n' + tail : '') };
+  const result = { ...candidate.body, [field]: recent };
+  const after = tokens(result);
+  if (after >= maxTokens || after >= info.before ||
+      info.reason === 'manual' && Buffer.byteLength(JSON.stringify(recent)) > maxCheckpoint) return false;
+  candidate.body = result;
+  Object.assign(info, { after, saved: info.before - after });
+  return true;
+}
+
 export function autoCompact(body, target, rule, chat) {
-  if (!rule || rule.scope === 'off' || (target.category ?? category(target.model)) !== 'language' ||
-      rule.scope === 'gpt' && !/(^|\/)gpt(?:[-_.]|\d|$)/i.test(target.model)) return { body };
+  if (!applies(target, rule)) return { body };
   const field = chat ? 'messages' : 'input';
   const items = body[field];
   const starts = Array.isArray(items) ? rounds(items) : [];
@@ -234,15 +272,17 @@ export function checkpoints(store) {
     }
     const full = { ...body, input: expanded };
     if (!dedicated && trigger < 0) return { body: full, restored: true };
-    const { body: reduced, info } = reduceHistory(full, 'input', expanded, rounds(expanded),
+    const candidate = reduceHistory(full, 'input', expanded, rounds(expanded),
       { keep: 8, tokens: 0 }, 'manual');
-    const output = [seal(secret, aad, reduced.input)];
+    const output = [seal(secret, aad, candidate.body.input)];
     const usage = { input_tokens: 0, output_tokens: 0, total_tokens: 0, input_tokens_details: { cached_tokens: 0 },
       output_tokens_details: { reasoning_tokens: 0 } };
     const reply = { id: (dedicated ? 'cmp_' : 'resp_') + randomUUID(), object: dedicated ? 'response.compaction' : 'response',
       created_at: Math.floor(Date.now() / 1000), output, usage };
     if (!dedicated) Object.assign(reply, { status: 'completed', model: body.model, store: false, error: null, incomplete_details: null });
-    return { reply, info };
+    return { reply, info: candidate.info, candidate, reseal() {
+      reply.output = [seal(secret, aad, candidate.body.input)];
+    } };
   };
 }
 

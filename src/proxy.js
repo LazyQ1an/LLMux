@@ -1,3 +1,4 @@
+import { normalizeUsage } from './pricing.js';
 import { autoCompact } from './compaction.js';
 import { randomUUID } from 'node:crypto';
 import { responsesToChat, responsesReply } from './responses-bridge.js';
@@ -135,7 +136,7 @@ function bufferedEvents(data, endpoint, body) {
 
 // No response bytes have been sent downstream here. Finish buffering JSON or
 // wait for the first SSE data line before committing to a target.
-async function dispatch({ router, model, endpoint, body, stream, clientSignal, client, reverse, plan, form, received, trace = [] }, targets, kind, hasFallback = false) {
+async function dispatch({ router, model, endpoint, body, stream, clientSignal, client, reverse, plan, form, received, trace = [], summarize, keyId }, targets, kind, hasFallback = false) {
   let attempts = 0;
   let lastError;
 
@@ -149,7 +150,7 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
     const normalTimeout = target.timeout_ms ?? provider.timeout_ms ?? router.config.timeout_ms;
     const timeout = stream && !plan && !reverse && (index + 1 < targets.length || hasFallback) && router.config.first_byte_timeout_ms
       ? Math.min(normalTimeout, router.config.first_byte_timeout_ms) : normalTimeout;
-    const timer = setTimeout(() => ac.abort(), timeout);
+    let timer;
     const signal = AbortSignal.any([ac.signal, clientSignal]);
     const started = performance.now();
     const tracking = router.latency.begin(target.key, kind, received);
@@ -185,6 +186,13 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
       const chat = plan && client ? !reverse : endpoint === '/chat/completions';
       const prepared = media.has(kind) ? { body } :
         autoCompact(body, target, router.sources.get(target.provider).compact, chat);
+      if (prepared.info && summarize) {
+        await summarize({ candidate: prepared, target, endpoint, router, model, keyId, trace, signal: clientSignal });
+        if (clientSignal.aborted) return { aborted: true, attempts };
+        if (!routable() || router.retired) continue;
+      }
+      // A slow auxiliary request must not exhaust the main generation deadline.
+      timer = setTimeout(() => ac.abort(), timeout);
       const activePlan = plan && prepared.info ? prepareTools(plan.group, prepared.body, chat) : plan;
       const headers = upstreamHeaders(provider);
       if (form) headers.delete('content-type');
@@ -403,16 +411,7 @@ async function dispatch({ router, model, endpoint, body, stream, clientSignal, c
   return lastError ? { error: lastError, attempts } : unavailable(router, model, kind);
 }
 
-export function normalizeUsage(usage) {
-  const toInt = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.trunc(Number(v))) : 0);
-  if (!usage || typeof usage !== 'object') return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
-  const prompt = toInt(usage.prompt_tokens ?? usage.input_tokens);
-  const completion = toInt(usage.completion_tokens ?? usage.output_tokens);
-  let total = toInt(usage.total_tokens);
-  total = Math.max(total, prompt + completion);
-  const cached_tokens = toInt(usage.prompt_tokens_details?.cached_tokens ?? usage.input_tokens_details?.cached_tokens);
-  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: total, cached_tokens };
-}
+export { normalizeUsage };
 
 /** Incrementally scans forwarded SSE text for the last `usage` object. */
 export function createUsageTap(target) {

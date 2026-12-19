@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { autoCompact, checkpoints, compactSettings } from '../src/compaction.js';
+import { autoCompact, checkpoints, compactSettings, summarySource } from '../src/compaction.js';
 import { Store } from '../src/db.js';
 
 const gpt = { model: 'vendor/GPT-4o' };
@@ -11,6 +11,19 @@ const turns = n => Array.from({ length: n }, (_, i) =>
   [{ role: 'user', content: '任务 ' + i + ' · src/main.js' }, { role: 'assistant', content: '修改完成，请运行 npm test。' }]).flat();
 const call = id => ({ type: 'function_call', name: 'read_file', arguments: '{}', call_id: id });
 const output = id => ({ type: 'function_call_output', call_id: id, output: '返回值 ' + id });
+
+test('summary selection bounds escaped text and excludes non-text content even in message parts', () => {
+  const item = { role: 'user', content: [
+    { type: 'input_text', text: 'Keep src/main.js ' + '\u0001'.repeat(2000) },
+    { type: 'reasoning', text: 'private thoughts' }, { type: 'input_file', text: 'private file' },
+  ] };
+  const { source } = summarySource({ older: Array(160).fill(item) });
+  assert.ok(source.length <= 36000);
+  assert.match(source, /Keep src/);
+  assert.doesNotMatch(source, /private/);
+  assert.match(summarySource({ older: [item] }).source, /Keep src/);
+  assert.equal(summarySource({ older: [call('one'), output('one')] }), undefined);
+});
 
 test('round threshold is inclusive, scoped to actual GPT language targets and leaves other requests intact', () => {
   const request = { model: 'public', messages: [system, ...turns(99)] };

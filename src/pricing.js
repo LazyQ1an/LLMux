@@ -34,6 +34,17 @@ export function catalog(data) {
   return Object.fromEntries([...items].filter(([, v]) => v.value).map(([k, v]) => [k, v.value]));
 }
 
+export function normalizeUsage(usage) {
+  const toInt = (v) => (Number.isFinite(Number(v)) ? Math.max(0, Math.trunc(Number(v))) : 0);
+  if (!usage || typeof usage !== 'object') return { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+  const prompt = toInt(usage.prompt_tokens ?? usage.input_tokens);
+  const completion = toInt(usage.completion_tokens ?? usage.output_tokens);
+  let total = toInt(usage.total_tokens);
+  total = Math.max(total, prompt + completion);
+  const cached_tokens = toInt(usage.prompt_tokens_details?.cached_tokens ?? usage.input_tokens_details?.cached_tokens);
+  return { prompt_tokens: prompt, completion_tokens: completion, total_tokens: total, cached_tokens };
+}
+
 export function estimate(rate, usage) {
   if (!rate || !usage || usage.prompt_tokens + usage.completion_tokens <= 0 ||
       usage.total_tokens > usage.prompt_tokens + usage.completion_tokens) return null;

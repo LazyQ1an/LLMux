@@ -42,9 +42,9 @@ async function gateway(t, handler, options = {}) {
   t.after(() => { store.close(); fs.rmSync(dir, { force: true, recursive: true }); });
   const app = createApp({ config, store, configPath });
   const origin = await local(t, app.server);
-  const request = (endpoint, body, key = 'demo') => fetch(origin + endpoint, {
+  const request = (endpoint, body, key = 'demo', signal = AbortSignal.timeout(5000)) => fetch(origin + endpoint, {
     headers: { authorization: 'Bearer ' + key }, method: body ? 'POST' : 'GET',
-    body: JSON.stringify(body), signal: AbortSignal.timeout(5000),
+    body: JSON.stringify(body), signal,
   });
   return { app, request, requests, store };
 }
@@ -570,7 +570,222 @@ const successEvent = (output, model = 'model') => ({
 const reply = text => ({ type: 'message', content: [{ type: 'output_text', text }] });
 const hello = { model: 'agent', messages: [{ role: 'user', content: 'hi' }] };
 
-const compactRule = { scope: 'all', turns: 100, tokens: 0, keep: 12 };
+test('hybrid timeout leaves time for normal completion and does not mark the channel unhealthy', async t => {
+  const { app, store, request, requests } = await gateway(t, ({ body }, res) => {
+    if (!isSummary(body)) chatAnswer(res, 'ok');
+  }, { models: { agent: 'a/model' }, timeout_ms: 450 });
+  app.router.configureCompact('a', hybrid);
+  const response = await request('/v1/chat/completions', { model: 'agent', messages: longInput() });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('x-llmux-summary'), 'fallback');
+  assert.equal(requests.length, 2);
+  assert.match(records(store)[0].trace[0].reason, /摘要超时/);
+  assert.equal(records(store)[0].usage_incomplete, 1);
+  assert.equal(app.router.candidates('agent', 'chat')[0].ready, true);
+});
+
+test('concurrent identical histories avoid duplicate generation and disconnect cancels only the pending summary', async t => {
+  const waiting = Promise.withResolvers();
+  const { app, store, request, requests } = await gateway(t, ({ body }, res) => {
+    if (isSummary(body)) return waiting.resolve();
+    chatAnswer(res, 'ok');
+  }, { models: { agent: 'a/model' } });
+  app.router.configureCompact('a', hybrid);
+  const ac = new AbortController();
+  const send = signal => request('/v1/chat/completions', { model: 'agent', messages: longInput() }, 'demo', signal);
+  const pending = send(ac.signal);
+  await waiting.promise;
+  const second = await send();
+  assert.equal(second.headers.get('x-llmux-summary'), 'fallback');
+  assert.equal(second.headers.get('x-llmux-attempts'), '1');
+  ac.abort();
+  await assert.rejects(pending, { name: 'AbortError' });
+  for (let i = 0; i < 80 && records(store).length < 2; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  const disconnected = records(store).find(r => r.status === 499);
+  assert.equal(disconnected.attempts, 1);
+  assert.equal(disconnected.trace.length, 1);
+  assert.equal(disconnected.trace[0].summary, true);
+  assert.equal(requests.length, 2);
+});
+
+test('an accepted summary is still metered when the primary generation fails', async t => {
+  const { app, store, request } = await gateway(t, ({ body }, res) => {
+    if (isSummary(body)) return chatAnswer(res, summaryText);
+    res.writeHead(503).end();
+  }, { models: { agent: 'a/model' } });
+  app.pricing.models.rates = { model: { input: 1, output: 2 } };
+  app.router.configureCompact('a', hybrid);
+  const client = store.createKey('editor', { tokens: 50 });
+  const result = await request('/v1/chat/completions', { model: 'agent', messages: longInput() }, client.key);
+  assert.equal(result.status, 503);
+  assert.equal(store.today(client.id).tokens, 69);
+  assert.equal(store.today(client.id).usd, 78 / 1e6);
+  assert.equal((await request('/v1/chat/completions', hello, client.key)).status, 429);
+});
+
+
+const hybrid = { mode: 'hybrid', scope: 'all', turns: 100, tokens: 0, keep: 12 };
+const summaryText = 'Keep the parser API stable. The previous tests passed. Next review the edge cases.';
+const isSummary = b => (b.max_completion_tokens ?? b.max_output_tokens) === 1200;
+const chatAnswer = (res, content, usage = { prompt_tokens: 60, completion_tokens: 9 }) =>
+  res.end(JSON.stringify({ model: 'model', choices: [{ finish_reason: 'stop', message: { content } }], usage }));
+const records = store => store.stats({ from: 0, to: Date.now() + 10, logs: true }).recent.rows;
+
+test('hybrid isolates cached prefixes by key, provider and history, preserves instructions and separately bills tiers', async t => {
+  const { app, store, requests, request } = await gateway(t, ({ body }, res) => {
+    chatAnswer(res, isSummary(body) ? summaryText : 'ok');
+  }, { models: { agent: 'a/model' } });
+  app.pricing.models.rates = { model: { input: 1, output: 2, tiers: [{ above: 100, input: 100, output: 200 }] } };
+  const key = store.createKey('editor', { requests: 10, tokens: 10000, usd: 1 });
+  app.router.configureCompact('a', hybrid);
+  const messages = [{ role: 'system', content: 'private instruction' }, ...longInput(),
+    { role: 'assistant', content: null, tool_calls: [{ type: 'function', id: 'tc', function: { name: 'read', arguments: '{}' } }] },
+    { role: 'tool', content: 'private tool output', tool_call_id: 'tc' }];
+  const send = (input, token = key.key) => request('/v1/chat/completions',
+    { model: 'agent', messages: input, tools: [{ type: 'function', function: { name: 'read' } }] }, token);
+  const first = await send(messages);
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-llmux-summary'), 'ai');
+  assert.equal(first.headers.get('x-llmux-attempts'), '2');
+  assert.equal(requests.length, 2);
+  assert.equal(requests[0].url, requests[1].url);
+  assert.equal(requests[0].body.tools, undefined);
+  assert.doesNotMatch(JSON.stringify(requests[0]), /private instruction|private tool output|private task 104/);
+  assert.match(JSON.stringify(requests[0]), /private task 0/);
+  const sent = requests[1].body.messages;
+  assert.deepEqual(sent[0], messages[0]);
+  assert.match(sent[1].content, /parser API/);
+  assert.equal(sent[1].role, 'user');
+  assert.deepEqual(sent.slice(-3), messages.slice(-3));
+  assert.equal(store.today(key.id).requests, 1);
+  assert.equal(store.today(key.id).tokens, 138);
+  assert.ok(Math.abs(store.today(key.id).usd - 156 / 1e6) < 1e-10);
+  const row = records(store)[0];
+  assert.equal(row.trace[0].summary, true);
+  assert.equal(row.trace[0].usage.total_tokens, 69);
+  assert.equal(row.trace[1].compact.method, 'ai');
+  assert.doesNotMatch(JSON.stringify(row), /parser API|private task|private tool/);
+  const again = await send([...messages, { role: 'user', content: 'continue' }]);
+  assert.equal(again.headers.get('x-llmux-summary'), 'cache');
+  assert.equal(again.headers.get('x-llmux-attempts'), '1');
+  assert.equal(store.today(key.id).tokens, 207);
+  assert.equal((await send(messages, store.createKey('other').key)).headers.get('x-llmux-summary'), 'ai');
+  const changed = messages.slice();
+  changed[2] = { role: 'user', content: 'different branch' };
+  assert.equal((await send(changed)).headers.get('x-llmux-summary'), 'ai');
+  assert.equal((await request('/admin/compaction', { provider: 'a', compact: { ...hybrid, mode: 'unknown' } })).status, 400);
+  assert.equal((await request('/admin/reload', {})).status, 200);
+  assert.equal(app.router.providers().a.compact.mode, 'hybrid');
+});
+
+test('one auxiliary request at most, even on main fallback, and prior summary cost survives failed generation', async t => {
+  const { app, store, requests, request } = await gateway(t, ({ url, body }, res) => {
+    if (isSummary(body)) return chatAnswer(res, summaryText);
+    if (url.startsWith('/a/')) return res.writeHead(503).end();
+    chatAnswer(res, 'ok');
+  }, { models: { agent: { strategy: 'ordered', targets: ['a/model', 'b/model'] } } });
+  for (const p of ['a','b']) app.router.configureCompact(p, hybrid);
+  const first = await request('/v1/chat/completions', { model: 'agent', messages: longInput() });
+  assert.equal(first.status, 200);
+  assert.equal(first.headers.get('x-llmux-summary'), 'fallback');
+  assert.equal(first.headers.get('x-llmux-attempts'), '3');
+  assert.deepEqual(requests.map(r => [r.url, isSummary(r.body)]),
+    [['/a/chat/completions', true], ['/a/chat/completions', false], ['/b/chat/completions', false]]);
+  assert.doesNotMatch(JSON.stringify(requests[2]), /parser API/);
+  assert.match(requests[2].body.messages[0].content, /历史摘录/);
+  assert.equal(records(store)[0].total_tokens, 138);
+  const next = await request('/v1/chat/completions', { model: 'agent', messages: longInput() });
+  assert.equal(next.headers.get('x-llmux-summary'), 'ai');
+  assert.equal(requests[3].url, '/b/chat/completions');
+});
+
+test('failed and incomplete summaries do not suspend the channel, expose content or call tools', async t => {
+  let failure = 'http';
+  const { app, requests, request, store } = await gateway(t, ({ body }, res) => {
+    if (!isSummary(body)) return chatAnswer(res, 'ok');
+    if (failure === 'http') return res.writeHead(403).end('SENSITIVE');
+    if (failure === 'mismatch') return res.end(JSON.stringify({ model: 'other', choices: [{ message: { content: 'SENSITIVE' } }] }));
+    if (failure === 'tool') return res.end(JSON.stringify({ model: 'model', choices: [{ message: { content: 'SENSITIVE', tool_calls: [{}] } }] }));
+    res.end(JSON.stringify({ status: 'incomplete', usage: { prompt_tokens: 60, completion_tokens: 1 } }));
+  }, { models: { agent: 'a/model' } });
+  app.router.configureCompact('a', hybrid);
+  for (failure of ['http', 'mismatch', 'tool', 'incomplete']) {
+    const key = store.createKey('editor');
+    const send = () => request('/v1/chat/completions', { ...hello, messages: longInput() }, key.key);
+    const res = await send();
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('x-llmux-summary'), 'fallback');
+    assert.match(requests.at(-1).body.messages[0].content, /历史摘录/);
+    assert.doesNotMatch(JSON.stringify(requests.at(-1)), /SENSITIVE/);
+    if (failure === 'incomplete') assert.equal(store.today(key.id).tokens, 130);
+    assert.equal((await send()).headers.get('x-llmux-attempts'), '1');
+  }
+  assert.equal(app.router.candidates('agent', 'chat').length, 1);
+  assert.equal(requests.length, 12);
+  assert.doesNotMatch(JSON.stringify(records(store)), /SENSITIVE/);
+});
+
+test('Responses-only hybrid supports SSE summaries, manual checkpoints, triggers and Chat bridging without a second generation', async t => {
+  const { app, request, store, requests } = await gateway(t, ({ body }, res) => {
+    bridgeStream(res, [successEvent([reply(isSummary(body) ? summaryText : 'ok')])]);
+  }, { require_coding: true, models: { agent: 'a/model' } });
+  app.router.configureCompact('a', hybrid);
+  const client = store.createKey('editor', { tokens: 5000 });
+  const body = { model: 'agent', input: longInput() };
+  const manual = () => request('/v1/responses/compact', body, client.key);
+  assert.equal((await manual()).headers.get('x-llmux-attempts'), '0');
+  app.router.coding.save(app.router.targets.get('a/model'), 'responses', { status: 'passed' });
+  const result = await manual();
+  assert.equal(result.headers.get('x-llmux-compaction'), 'ai');
+  const checkpoint = await result.json();
+  assert.equal(checkpoint.usage.total_tokens, 59);
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].body.stream, true);
+  assert.equal(requests[0].body.store, false);
+  assert.equal(store.today(client.id).tokens, 59);
+  assert.doesNotMatch(JSON.stringify(checkpoint), /private task|parser API/);
+  const trigger = await request('/v1/responses', { ...body, stream: true, input: [...body.input, { type: 'compaction_trigger' }] }, client.key);
+  assert.equal(trigger.headers.get('x-llmux-compaction'), 'cache');
+  assert.match(await trigger.text(), /response.completed/);
+  assert.equal(requests.length, 1);
+  assert.equal((await request('/v1/responses', { model: 'agent', stream: true,
+    input: [...checkpoint.output, { role: 'user', content: 'continue' }] }, client.key)).status, 200);
+  assert.match(requests.at(-1).body.input[0].content, /parser API/);
+  const bridged = await request('/v1/chat/completions', { model: 'agent', messages: longInput(), stream: true });
+  assert.equal(bridged.headers.get('x-llmux-summary'), 'ai');
+  assert.match(await bridged.text(), /ok/);
+  assert.ok(requests.every(r => r.url === '/a/responses'));
+});
+
+test('a rejected manual summary does not freeze a token-limited key after a successful local fallback', async t => {
+  const { app, store, request } = await gateway(t, ({ body }, res) => {
+    if (isSummary(body)) return res.writeHead(403).end();
+    chatAnswer(res, 'ok');
+  }, { models: { agent: 'a/model' } });
+  app.router.configureCompact('a', hybrid);
+  const client = store.createKey('editor', { tokens: 5000 });
+  const res = await request('/v1/responses/compact', { model: 'agent', input: longInput() }, client.key);
+  assert.equal(res.headers.get('x-llmux-compaction'), 'fallback');
+  assert.equal(store.today(client.id).requests, 1);
+  assert.equal(store.today(client.id).missing, 0);
+  assert.equal((await request('/v1/chat/completions', hello, client.key)).status, 200);
+});
+
+test('summary usage never masks an unmetered completion under a token limit', async t => {
+  const { app, request, store } = await gateway(t, ({ body }, res) => {
+    chatAnswer(res, isSummary(body) ? summaryText : 'ok', isSummary(body) ? undefined : null);
+  }, { models: { agent: 'a/model' } });
+  app.router.configureCompact('a', hybrid);
+  const key = store.createKey('editor', { tokens: 5000 });
+  const send = () => request('/v1/chat/completions', { ...hello, messages: longInput() }, key.key);
+  assert.equal((await send()).status, 200);
+  assert.equal(store.today(key.id).missing, 1);
+  assert.equal(store.today(key.id).tokens, 69);
+  assert.equal((await send()).status, 429);
+});
+
+
+const compactRule = { scope: 'all', turns: 100, tokens: 0, keep: 12, mode: 'local' };
 const longInput = () => Array.from({ length: 105 }, (_, index) => ({ role: 'user', content: 'private task ' + index }));
 
 test('per-gateway compact settings require admin, validate and survive reload', async t => {
